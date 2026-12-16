@@ -8200,8 +8200,49 @@ def health_check():
 
 @sms_app.route('/sms', methods=['GET'])
 def sms_health_check():
-    """Browser দিয়ে চেক করার জন্য GET endpoint।"""
-    return {"status": "SMS Webhook is running ✅", "usage": "POST JSON: {from, body}"}, 200
+    """GET /sms — প্রথমত browser health-check। কিন্তু SMS Forwarder অ্যাপ অনেক সময় GET দিয়ে SMS পাঠায়:
+        /sms?key=<SECRET><SMS টেক্সট>          (secret আর SMS জোড়া লাগানো — লগে যেমন দেখা গেছে)
+        /sms?key=<SECRET>&body=<SMS টেক্সট>    (সঠিক ফরম্যাট)
+    এই দুইটাই এখন process হবে। কোনো key না থাকলে শুধু health-check রিটার্ন করবে।"""
+    try:
+        args = flask_request.args
+        key_val = args.get('key', '') or ''
+        if not key_val:
+            return {"status": "SMS Webhook is running ✅", "usage": "POST JSON: {from, body}"}, 200
+
+        # SECRET দিয়ে শুরু না হলে reject
+        if not key_val.startswith(SMS_WEBHOOK_SECRET):
+            logging.warning(f"SMS webhook (GET) unauthorized: {flask_request.remote_addr}")
+            return {"status": "unauthorized"}, 403
+
+        sms_body = key_val[len(SMS_WEBHOOK_SECRET):].strip()      # secret এর পরের অংশই SMS
+        sender = ""
+        for k in ("from", "sender", "number", "address", "title"):
+            if args.get(k):
+                sender = str(args.get(k))[:100]
+                break
+        if not sms_body:
+            for k in ("body", "message", "text", "msg", "sms", "content", "bigText"):
+                if args.get(k):
+                    sms_body = str(args.get(k))[:500]
+                    break
+        sms_body = sms_body[:500]
+        if not sms_body:
+            return {"status": "SMS Webhook is running ✅", "note": "no sms body"}, 200
+
+        _maybe_cleanup_old_sms()
+        now_ts = _time_module.time()
+        _sms_request_times[:] = [t for t in _sms_request_times if now_ts - t < 60]
+        if len(_sms_request_times) >= 100:
+            return {"status": "rate_limited"}, 429
+        _sms_request_times.append(now_ts)
+
+        logging.info(f"SMS received (GET) | from={sender!r} | body={sms_body[:100]}")
+        _EXECUTOR.submit(process_sms, sender, sms_body)
+        return {"status": "ok"}, 200
+    except Exception as e:
+        logging.error(f"SMS webhook (GET) error: {e}")
+        return {"status": "error"}, 500
 
 # Pre-built response object — প্রতিটা request এ নতুন dict না বানিয়ে একটাই ব্যবহার করো
 _WEBHOOK_OK  = ('{"status":"ok"}', 200, {"Content-Type": "application/json"})
@@ -28145,6 +28186,8 @@ def _render_dep_method_select(user_id, message_id=None):
             _mbtns.append(InlineBtn("💳 Binance Pay", callback_data="depbc_pay"))
         if _st.get("dep_binance_bsc_enabled", True):
             _mbtns.append(InlineBtn("🟡 BSC / BEP-20", callback_data="depbc_bsc"))
+        if _st.get("dep_binance_ltc_enabled", True):
+            _mbtns.append(InlineBtn("Ł Litecoin (LTC)", callback_data="depbc_ltc"))
     for _i in range(0, len(_mbtns), 2):
         markup.row(*_mbtns[_i:_i + 2])
     markup.row(InlineBtn(L["go_back"], callback_data="dep_back_to_origin"))
@@ -28186,7 +28229,7 @@ BINANCE_API_SECRET  = os.environ.get('BINANCE_API_SECRET', '').strip()
 BINANCE_PAY_UID     = os.environ.get('BINANCE_PAY_UID', '').strip()
 BINANCE_BSC_DEPOSIT_ADDRESS = os.environ.get('BINANCE_BSC_DEPOSIT_ADDRESS', '').strip()
 
-_BINANCE_KEYED_METHODS = ("BinanceAuto", "BinancePay", "BinanceBSC")
+_BINANCE_KEYED_METHODS = ("BinanceAuto", "BinancePay", "BinanceBSC", "BinanceLTC")
 _binance_http = http_requests.Session()   # একটাই reusable session (প্রতি verify তে নতুন নয়)
 _bc_last_try = {}          # user_id -> last verify timestamp (spam guard)
 _bc_fail_log = {}          # user_id -> [failed verify timestamps]
@@ -28235,7 +28278,8 @@ def _bc_tx_time_ms(tx, *keys):
 def _bc_crypto_available(st):
     """Binance Crypto বাটন দেখানো হবে কিনা: main toggle ON + অন্তত একটা সাব-মেথড ON।"""
     return bool(st.get("dep_binance_crypto_enabled", True)
-                and (st.get("dep_binance_pay_enabled", True) or st.get("dep_binance_bsc_enabled", True)))
+                and (st.get("dep_binance_pay_enabled", True) or st.get("dep_binance_bsc_enabled", True)
+                     or st.get("dep_binance_ltc_enabled", True)))
 
 
 def _bc_lang_bn(user_id):
@@ -28268,14 +28312,37 @@ def _bc_admin_alert(tag, text):
 
 
 # ───────────── Binance signed API ─────────────
-def _binance_signed_get(path, extra_params=None, timeout=15):
+# Binance সার্ভার সময় - লোকাল সময় (ms)। -1021 timestamp error ঠেকাতে।
+_bc_time_offset_ms = 0
+_bc_time_synced_at = 0.0
+_BC_TIME_RESYNC_SEC = 300
+
+
+def _bc_sync_time():
+    """Binance এর server time থেকে offset বের করে। ফেল করলে আগের offset-ই থাকে।"""
+    global _bc_time_offset_ms, _bc_time_synced_at
+    try:
+        t0 = _time_module.time()
+        resp = _binance_http.get("https://api.binance.com/api/v3/time", timeout=5)
+        t1 = _time_module.time()
+        server_ms = int(resp.json()["serverTime"])
+        _bc_time_offset_ms = server_ms - int((t0 + t1) * 500)
+        _bc_time_synced_at = t1
+    except Exception as exc:
+        logging.warning(f"Binance time sync failed: {type(exc).__name__}")
+
+
+def _binance_signed_get(path, extra_params=None, timeout=15, _retry=True):
     """HMAC-SHA256 signed GET (SAPI). Secret কখনো log হয় না।
     temporary network/API error → ConnectionError / RuntimeError (payment fail প্রমাণ নয়)।"""
     if not BINANCE_API_KEY:
         raise RuntimeError("Binance API key is not configured")
     if not BINANCE_API_SECRET:
         raise RuntimeError("Binance API secret is not configured")
-    now_ms = int(_time_module.time() * 1000)
+    if _time_module.time() - _bc_time_synced_at > _BC_TIME_RESYNC_SEC:
+        _bc_sync_time()
+    # ৫০০ms পিছিয়ে রাখা হলো: সামান্য পিছনে থাকলে সমস্যা নেই, সামনে থাকলে reject হয়
+    now_ms = int(_time_module.time() * 1000) + _bc_time_offset_ms - 500
     params = list(extra_params or []) + [("timestamp", str(now_ms)), ("recvWindow", "5000")]
     query = "&".join(f"{k}={v}" for k, v in params)
     signature = hmac.new(BINANCE_API_SECRET.encode(), query.encode(), hashlib.sha256).hexdigest()
@@ -28284,6 +28351,9 @@ def _binance_signed_get(path, extra_params=None, timeout=15):
         resp = _binance_http.get(url, headers={"X-MBX-APIKEY": BINANCE_API_KEY}, timeout=timeout)
     except http_requests.exceptions.RequestException as exc:
         raise ConnectionError(f"Binance connection failed: {type(exc).__name__}") from exc
+    if resp.status_code >= 400 and _retry and "-1021" in resp.text:
+        _bc_sync_time()
+        return _binance_signed_get(path, extra_params, timeout, _retry=False)
     if resp.status_code >= 400:
         raise RuntimeError(f"Binance API {resp.status_code}: {resp.text[:300]}")
     try:
@@ -28369,7 +28439,7 @@ def verify_binance_pay_transaction(txid, expected):
     return {"state": "NOT_FOUND"}
 
 
-def verify_binance_bsc_deposit(txid, expected):
+def verify_binance_bsc_deposit(txid, expected, want_coin="USDT", want_net="BSC", cutoff_ms=None):
     """BSC (BEP-20) USDT deposit verification — Binance deposit history দিয়ে।
     TxHash + network=BSC + coin=USDT + credited status + exact Decimal amount।
     Returns {"state": SUCCESS|NOT_FOUND|PENDING|WRONG_AMOUNT|WRONG_TOKEN|WRONG_NETWORK|FAILED, "tx": ...}"""
@@ -28396,15 +28466,15 @@ def verify_binance_bsc_deposit(txid, expected):
     first_problem = None
     for tx in matches:
         tx_ms = _bc_tx_time_ms(tx, "insertTime", "completeTime")
-        if tx_ms is None or tx_ms < get_binance_crypto_cutoff_ms():
+        if tx_ms is None or tx_ms < (cutoff_ms or get_binance_crypto_cutoff_ms()):
             first_problem = first_problem or {"state": "OLD_PAYMENT", "tx": tx}
             continue
         coin = str(tx.get("coin") or tx.get("asset") or "").upper()
         network = str(tx.get("network") or "").upper()
-        if coin != "USDT":
+        if coin != want_coin:
             first_problem = first_problem or {"state": "WRONG_TOKEN", "tx": tx}
             continue
-        if network != "BSC":
+        if network != want_net:
             first_problem = first_problem or {"state": "WRONG_NETWORK", "tx": tx}
             continue
         try:
@@ -28442,6 +28512,37 @@ def get_binance_bsc_deposit_address():
     return addr
 
 
+# ───────────── Ł Litecoin ─────────────
+BINANCE_LTC_DEPOSIT_ADDRESS = os.environ.get('BINANCE_LTC_DEPOSIT_ADDRESS', '').strip()
+# LTC চালুর আগের কোনো ডিপোজিট claim করা যাবে না (১৬ ডিসেম্বর ২০২৬, ০০:০০ UTC)
+BINANCE_LTC_CUTOFF_MS = 1797379200000
+_bc_ltc_addr_cache = {"addr": "", "ts": 0.0}
+
+
+def get_binance_ltc_deposit_address():
+    if BINANCE_LTC_DEPOSIT_ADDRESS:
+        return BINANCE_LTC_DEPOSIT_ADDRESS
+    now = _time_module.time()
+    if _bc_ltc_addr_cache["addr"] and now - _bc_ltc_addr_cache["ts"] < 3600:
+        return _bc_ltc_addr_cache["addr"]
+    data = _binance_signed_get("/sapi/v1/capital/deposit/address", [("coin", "LTC"), ("network", "LTC")])
+    addr = str((data or {}).get("address") or "").strip() if isinstance(data, dict) else ""
+    if not addr:
+        raise RuntimeError("LTC deposit address not available")
+    _bc_ltc_addr_cache.update({"addr": addr, "ts": now})
+    return addr
+
+
+def get_ltc_usdt_price():
+    resp = _binance_http.get("https://api.binance.com/api/v3/ticker/price?symbol=LTCUSDT", timeout=10)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"LTC price API {resp.status_code}")
+    price = Decimal(str(resp.json()["price"]))
+    if price <= 0:
+        raise RuntimeError("Invalid LTC price")
+    return price
+
+
 # ───────────── 🚫 TrxID / Order ID BLOCK LIST ─────────────
 def _blk_norm(v):
     v = str(v or "").strip().upper()
@@ -28452,7 +28553,7 @@ def _blk_norm(v):
 def _blk_variants(v):
     n = _blk_norm(v)
     out = {n}
-    for pre in ("BNCPAY-", "BNCBSC-"):
+    for pre in ("BNCPAY-", "BNCBSC-", "BNCLTC-"):
         if n.startswith(pre):
             out.add(n[len(pre):])
     return out
@@ -28501,8 +28602,8 @@ def admin_unblock_trx_id(raw):
 # ───────────── verify + credit (double-credit safe) ─────────────
 def _bc_verify_and_credit(user_id, kind, txid, expected):
     """kind: 'pay' | 'bsc'.  Returns (state, tx_or_None)."""
-    method = "BinancePay" if kind == "pay" else "BinanceBSC"
-    key = ("BNCPAY-" if kind == "pay" else "BNCBSC-") + str(txid).strip().upper()
+    method = {"pay": "BinancePay", "bsc": "BinanceBSC", "ltc": "BinanceLTC"}[kind]
+    key = {"pay": "BNCPAY-", "bsc": "BNCBSC-", "ltc": "BNCLTC-"}[kind] + str(txid).strip().upper()
     # একই txid এর জন্য একবারে একটাই thread: check → verify → approve একসাথে (lock এর ভেতরে)
     with get_trx_lock(key):
         db = load_db()
@@ -28511,8 +28612,16 @@ def _bc_verify_and_credit(user_id, kind, txid, expected):
         if admin_is_trx_blocked(txid, key):
             return "BLOCKED", None
         try:
-            res = (verify_binance_pay_transaction(txid, expected) if kind == "pay"
-                   else verify_binance_bsc_deposit(txid, expected))
+            if kind == "pay":
+                res = verify_binance_pay_transaction(txid, expected)
+            elif kind == "bsc":
+                res = verify_binance_bsc_deposit(txid, expected)
+            else:
+                res = verify_binance_bsc_deposit(txid, expected, "LTC", "LTC", BINANCE_LTC_CUTOFF_MS)
+            # LTC হলে যাচাইয়ের সময়ের বাজার দরে USDT তে রূপান্তর
+            usdt_value = expected
+            if kind == "ltc" and res.get("state") == "SUCCESS":
+                usdt_value = expected * get_ltc_usdt_price()
         except Exception as e:
             logging.error(f"Binance verify ERROR | kind={kind} | {type(e).__name__}: {str(e)[:200]}")
             return "ERROR", str(e)[:200]
@@ -28520,11 +28629,11 @@ def _bc_verify_and_credit(user_id, kind, txid, expected):
         if state != "SUCCESS":
             return state, res.get("tx")
 
-        bdt = round(float(expected) * float(get_usd_bdt_rate(db)), 2)
+        bdt = round(float(usdt_value) * float(get_usd_bdt_rate(db)), 2)
         req_id = f"DEP-{uuid.uuid4().hex[:6].upper()}"
         record = {
             "request_id": req_id, "user_id": user_id, "method": method,
-            "amount": bdt, "usdt_amount": float(expected),
+            "amount": bdt, "usdt_amount": round(float(usdt_value), 6),
             "transaction_id": key, "provider_txid": str(txid).strip(),
             "status": "pending", "date": get_now(), "is_auto": True,
         }
@@ -28550,8 +28659,8 @@ def _bc_verify_and_credit(user_id, kind, txid, expected):
                 f"✅ <b>Binance Crypto Deposit Auto-Approved</b>\n\n"
                 f"🆔 Request: <code>{req_id}</code>\n"
                 f"👤 User: <code>{user_id}</code>\n"
-                f"💳 {'Binance Pay' if kind == 'pay' else 'BSC / BEP-20'}\n"
-                f"💰 {_bc_fmt(expected)} USDT → {bdt} BDT\n"
+                f"💳 { {'pay': 'Binance Pay', 'bsc': 'BSC / BEP-20', 'ltc': 'Litecoin'}[kind]}\n"
+                f"💰 {_bc_fmt(expected)} {'LTC' if kind == 'ltc' else 'USDT'} → {bdt} BDT\n"
                 f"🔑 <code>{str(txid).strip()[:80]}</code>",
                 parse_mode="HTML")
         except Exception:
@@ -28569,6 +28678,8 @@ def _render_binance_crypto_menu(user_id, message_id=None):
         markup.add(InlineBtn("💳 Binance Pay", callback_data="depbc_pay"))
     if st.get("dep_binance_bsc_enabled", True):
         markup.add(InlineBtn("🟡 BSC / BEP-20 (USDT)", callback_data="depbc_bsc"))
+    if st.get("dep_binance_ltc_enabled", True):
+        markup.add(InlineBtn("Ł Litecoin (LTC)", callback_data="depbc_ltc"))
     markup.add(InlineBtn(L["go_back"], callback_data="depbc_back"))
     markup.add(InlineBtn(L["cancel"], callback_data="dep_cancel_flow"))
     text = _bc_txt(user_id,
@@ -28589,6 +28700,7 @@ def handle_binance_crypto_cb(call):
     st = load_db().get("settings", {})
     if call.data == "depbc_pay" and not (st.get("dep_binance_crypto_enabled", True) and st.get("dep_binance_pay_enabled", True)) \
        or call.data == "depbc_bsc" and not (st.get("dep_binance_crypto_enabled", True) and st.get("dep_binance_bsc_enabled", True)) \
+       or call.data == "depbc_ltc" and not (st.get("dep_binance_crypto_enabled", True) and st.get("dep_binance_ltc_enabled", True)) \
        or call.data == "depbc_menu" and not _bc_crypto_available(st):
         try:
             bot.answer_callback_query(call.id, "⛔ This option is temporarily unavailable.", show_alert=True)
@@ -28609,8 +28721,8 @@ def _binance_crypto_cb_worker(call):
             _render_binance_crypto_menu(user_id, call.message.message_id)
         elif call.data == "depbc_back":
             _render_dep_method_select(user_id, message_id=call.message.message_id)
-        elif call.data in ("depbc_pay", "depbc_bsc"):
-            _bc_start_flow(call, "pay" if call.data == "depbc_pay" else "bsc")
+        elif call.data in ("depbc_pay", "depbc_bsc", "depbc_ltc"):
+            _bc_start_flow(call, call.data[len("depbc_"):])
     except Exception as e:
         _cw_generic_crash_handler(call, "binance_crypto_cb", e)
 
@@ -28633,6 +28745,28 @@ def _bc_start_flow(call, kind):
             f"3️⃣ Enter the exact USDT amount you sent, then the Order ID\n\n"
             f"⚠️ Only <b>USDT</b> is accepted and the amount must match exactly.\n"
             f"💱 Rate: 1 USDT = {rate} BDT\n\n👉 Enter USDT amount:👇")
+    elif kind == "ltc":
+        try:
+            addr = get_binance_ltc_deposit_address()
+            price = get_ltc_usdt_price()
+        except Exception as e:
+            logging.error(f"LTC setup failed: {type(e).__name__}: {str(e)[:200]}")
+            _bc_admin_alert("ltc_addr", f"⚠️ <b>LTC deposit চালু করা যায়নি</b>\n<code>{str(e)[:200]}</code>")
+            bot.send_message(user_id, _bc_txt(user_id, "❌ এই মুহূর্তে LTC ডিপোজিট চালু নেই। একটু পরে চেষ্টা করুন।",
+                                              "❌ LTC deposit is unavailable right now. Please try again later."))
+            return
+        approx = round(float(price) * float(rate), 2)
+        text = _bc_txt(user_id,
+            f"Ł <b>Litecoin (LTC) ডিপোজিট</b>\n━━━━━━━━━━━━━━━━\n"
+            f"1️⃣ শুধু <b>LTC</b> পাঠান, <b>Litecoin</b> নেটওয়ার্কে, এই ঠিকানায়:\n<code>{addr}</code>\n"
+            f"2️⃣ পাঠানোর পর <b>TxID</b> কপি করুন\n"
+            f"3️⃣ অ্যাড্রেসে ঠিক যত LTC পৌঁছেছে সেই amount, তারপর TxID দিন\n\n"
+            f"💱 এখন 1 LTC ≈ {approx} BDT (ভেরিফাইয়ের সময়ের দরে ব্যালেন্স যোগ হবে)\n\n👉 LTC amount লিখুন:👇",
+            f"Ł <b>Litecoin (LTC) Deposit</b>\n━━━━━━━━━━━━━━━━\n"
+            f"1️⃣ Send only <b>LTC</b> on the <b>Litecoin</b> network to:\n<code>{addr}</code>\n"
+            f"2️⃣ Copy the <b>TxID</b> after sending\n"
+            f"3️⃣ Enter the exact LTC amount received at the address, then the TxID\n\n"
+            f"💱 Now 1 LTC ≈ {approx} BDT (credited at the rate at verification time)\n\n👉 Enter LTC amount:👇")
     else:
         try:
             addr = get_binance_bsc_deposit_address()
@@ -28676,7 +28810,7 @@ def _bc_ask_amount(message, kind):
         if message.text == L["cancel"]:
             _deposit_cancel_to_main(user_id); return
         raw = (message.text or "").strip().replace(",", ".")
-        if not re.fullmatch(r"\d+(\.\d{1,6})?", raw) or Decimal(raw) <= 0:
+        if not re.fullmatch(r"\d+(\.\d{1,8})?" if kind == "ltc" else r"\d+(\.\d{1,6})?", raw) or Decimal(raw) <= 0:
             if _dep_amount_bump_fail(user_id) >= 2:      # stray-click guard (existing flow এর মতো)
                 _dep_amount_clear_fail(user_id)
                 try:
@@ -28690,7 +28824,9 @@ def _bc_ask_amount(message, kind):
             bot.register_next_step_handler(msg, lambda m: _bc_ask_amount(m, kind)); return
         _dep_amount_clear_fail(user_id)
         amount = Decimal(raw)
-        bdt = round(float(amount) * float(get_usd_bdt_rate()), 2)
+        coin = "LTC" if kind == "ltc" else "USDT"
+        unit_usdt = get_ltc_usdt_price() if kind == "ltc" else Decimal(1)
+        bdt = round(float(amount * unit_usdt) * float(get_usd_bdt_rate()), 2)
         if bdt < MIN_DEPOSIT:
             msg = bot.send_message(user_id, t(user_id, "dep_min"), parse_mode="HTML", reply_markup=get_cancel_button(user_id))
             bot.register_next_step_handler(msg, lambda m: _bc_ask_amount(m, kind)); return
@@ -28701,9 +28837,9 @@ def _bc_ask_amount(message, kind):
                 parse_mode="HTML", reply_markup=get_cancel_button(user_id))
             bot.register_next_step_handler(msg, lambda m: _bc_ask_amount(m, kind)); return
         prompt = _bc_txt(user_id,
-            f"💰 Amount: <b>{_bc_fmt(amount)} USDT</b> (≈ {fmt_bdt_precise(bdt)} BDT)\n\n"
+            f"💰 Amount: <b>{_bc_fmt(amount)} {coin}</b> (≈ {fmt_bdt_precise(bdt)} BDT)\n\n"
             + ("👉 আপনার Binance Pay <b>Order ID</b> পাঠান:👇" if kind == "pay" else "👉 আপনার <b>Transaction Hash (TxID)</b> পাঠান:👇"),
-            f"💰 Amount: <b>{_bc_fmt(amount)} USDT</b> (≈ {fmt_bdt_precise(bdt)} BDT)\n\n"
+            f"💰 Amount: <b>{_bc_fmt(amount)} {coin}</b> (≈ {fmt_bdt_precise(bdt)} BDT)\n\n"
             + ("👉 Send your Binance Pay <b>Order ID</b>:👇" if kind == "pay" else "👉 Send your <b>Transaction Hash (TxID)</b>:👇"))
         msg = bot.send_message(user_id, prompt, parse_mode="HTML", reply_markup=get_cancel_button(user_id))
         bot.register_next_step_handler(msg, lambda m: _bc_ask_txid(m, kind, amount, 0))
@@ -28806,6 +28942,9 @@ def _bc_ask_txid(message, kind, amount, attempts):
             "FAILED":        ("এই পেমেন্টের স্ট্যাটাস সফল নয়।", "This payment's status is not successful."),
             "OLD_PAYMENT":   ("এটি আগের পেমেন্ট — শুধু নতুন পেমেন্ট গ্রহণযোগ্য।", "This is an old payment — only new payments are accepted."),
         }
+        if kind == "ltc":
+            reasons["WRONG_TOKEN"] = ("পেমেন্টটি LTC নয়।", "The payment is not LTC.")
+            reasons["WRONG_NETWORK"] = ("পেমেন্টটি Litecoin নেটওয়ার্কে হয়নি।", "The payment was not made on the Litecoin network.")
         bn_r, en_r = reasons.get(state, ("যাচাই সম্ভব হয়নি।", "Could not verify."))
         _finish(_bc_txt(user_id,
             f"❌ <b>যাচাই ব্যর্থ</b>\n{bn_r}\n\nসাহায্যের জন্য: @{SUPPORT_USERNAME}",
@@ -28813,8 +28952,8 @@ def _bc_ask_txid(message, kind, amount, attempts):
         try:
             bot.send_message(ADMIN_ID,
                 f"⚠️ <b>Binance Crypto — যাচাই ব্যর্থ ({state})</b>\n\n"
-                f"👤 User: <code>{user_id}</code>\n💳 {'Binance Pay' if kind == 'pay' else 'BSC / BEP-20'}\n"
-                f"💰 User amount: {_bc_fmt(amount)} USDT\n🔑 <code>{txid[:80]}</code>\n"
+                f"👤 User: <code>{user_id}</code>\n💳 { {'pay': 'Binance Pay', 'bsc': 'BSC / BEP-20', 'ltc': 'Litecoin'}[kind]}\n"
+                f"💰 User amount: {_bc_fmt(amount)} {'LTC' if kind == 'ltc' else 'USDT'}\n🔑 <code>{txid[:80]}</code>\n"
                 f"📦 Binance amount: <code>{str((tx or {}).get('amount', 'N/A'))[:30]}</code>\n\n"
                 f"<i>প্রয়োজনে ম্যানুয়ালি ব্যালেন্স যোগ করুন।</i>", parse_mode="HTML")
         except Exception:
@@ -28839,6 +28978,7 @@ def _bnc_admin_settings_view(db):
     markup.add(_row("Binance Crypto (menu)", "dep_binance_crypto_enabled", "admin_bnc_tg_crypto"))
     markup.add(_row("  ↳ Binance Pay", "dep_binance_pay_enabled", "admin_bnc_tg_pay"))
     markup.add(_row("  ↳ BSC / BEP-20", "dep_binance_bsc_enabled", "admin_bnc_tg_bsc"))
+    markup.add(_row("  ↳ Litecoin (LTC)", "dep_binance_ltc_enabled", "admin_bnc_tg_ltc"))
     markup.add(InlineBtn("🔙 Admin Panel", style="primary", callback_data="back_admin"))
     api_ok = "✅" if (BINANCE_API_KEY and BINANCE_API_SECRET) else "❌ (BINANCE_API_KEY / BINANCE_API_SECRET সেট নেই)"
     text = (
@@ -29079,6 +29219,26 @@ def ask_for_amount(message, method, account, is_auto):
                 f"সাহায্যের জন্য: @{SUPPORT_USERNAME}",
                 parse_mode="HTML", reply_markup=get_cancel_button(user_id))
             bot.register_next_step_handler(msg, lambda m: ask_for_amount(m, method, account, is_auto)); return
+
+        # 📱 Bangla QR — TrxID এর বদলে ফোন নম্বরের শেষ ৪ ডিজিট চাও
+        if method == "BanglaQR":
+            _bq_disp = int(amount) if amount == int(amount) else amount
+            if lang == "bn":
+                _bq_prompt = (
+                    f"📱 <b>Bangla QR</b>\n\n💰 <b>Amount: {_bq_disp} BDT</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    f"📞 যে নম্বর থেকে টাকা পাঠিয়েছেন তার <b>শেষ ৪ ডিজিট</b> লিখুন:👇\n"
+                    f"<i>উদাহরণ: 9109</i>")
+            else:
+                _bq_prompt = (
+                    f"📱 <b>Bangla QR</b>\n\n💰 <b>Amount: {_bq_disp} BDT</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    f"📞 Enter the <b>last 4 digits</b> of the number you paid from:👇\n"
+                    f"<i>Example: 9109</i>")
+            msg = bot.send_message(user_id, _bq_prompt,
+                parse_mode="HTML", reply_markup=get_cancel_button(user_id))
+            bot.register_next_step_handler(msg, lambda m: process_banglaqr_last4(m, amount))
+            return
 
         # amount integer format এ দেখাও (12.0 → 12)
         display_amount = int(amount) if amount == int(amount) else amount
@@ -29748,6 +29908,7 @@ def approve_deposit(admin_id, request_id, call):
         _DB_EXECUTOR.submit(_update_db_path_sync, "/verified_trxids",
                          {str(i): v for i, v in enumerate(db.get("verified_trxids", []))})
         _update_db_cache_in_place(db)  # cache sync করো
+        _dep_stats_add(method, amount)   # 📊 মেথড অনুযায়ী হিসাব
 
     # ⚡ User কে সাথে সাথে clear balance notification
     try:
@@ -31551,6 +31712,92 @@ def handle_2fa_showcode_fallback(call):
 #   • Bkash / Nagad / Rocket নম্বর পরিবর্তন
 #   • Support Username পরিবর্তন
 # ═══════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════
+# 📊 DEPOSIT হিসাব — প্রতিটা পেমেন্ট মেথডে কত টাকা / কয়টা ডিপোজিট approve হয়েছে
+#   • settings/dep_stats = {"since": <তারিখ>, "methods": {method: {"total": X, "count": N}}}
+#   • auto approve ও admin manual approve — দুই জায়গা থেকেই _dep_stats_add() ডাকা হয়
+#   • "ক্লিয়ার" দিলে শুধু এই হিসাব শূন্য হয় (ইউজারের ব্যালেন্স / deposit history অক্ষত), নতুন করে গোনা শুরু
+# ═══════════════════════════════════════════════════════════
+_dep_stats_lock = threading.Lock()
+_DEP_STATS_MAIN = ["Bkash", "Nagad", "Rocket", "BanglaQR"]   # সবসময় দেখানো হবে (০ হলেও)
+
+
+def _dep_stats_add(method, amount):
+    """একটা approved ডিপোজিট হিসাবে যোগ করো (যে কোনো ব্যর্থতায় approve ফ্লো আটকাবে না)।"""
+    try:
+        method = str(method or "Unknown").replace("/", "-")
+        amt = round(float(amount), 2)
+        with _dep_stats_lock:
+            db = load_db()
+            st = db.setdefault("settings", {}).get("dep_stats")
+            if not isinstance(st, dict):
+                st = {"since": get_now(), "methods": {}}
+            st.setdefault("since", get_now())
+            ms = st.setdefault("methods", {})
+            m = ms.setdefault(method, {"total": 0, "count": 0})
+            m["total"] = round(float(m.get("total", 0)) + amt, 2)
+            m["count"] = int(m.get("count", 0)) + 1
+            db["settings"]["dep_stats"] = st
+            update_db_path("/settings/dep_stats", st, _async=False)
+            _update_db_cache_in_place(db)
+    except Exception as e:
+        logging.error(f"dep_stats add error | method={method} | amount={amount} | {e}", exc_info=True)
+
+
+def _dep_stats_clear():
+    with _dep_stats_lock:
+        db = load_db()
+        st = {"since": get_now(), "methods": {}}
+        db.setdefault("settings", {})["dep_stats"] = st
+        update_db_path("/settings/dep_stats", st, _async=False)
+        _update_db_cache_in_place(db)
+
+
+def _fmt_money(v):
+    v = round(float(v), 2)
+    return f"{int(v):,}" if v == int(v) else f"{v:,.2f}"
+
+
+def _dep_stats_view(confirm=False):
+    db = load_db()
+    st = (db.get("settings", {}) or {}).get("dep_stats")
+    if not isinstance(st, dict):
+        st = {"since": None, "methods": {}}
+    ms = st.get("methods", {}) or {}
+    icons = {"Bkash": "🟠", "Nagad": "🟢", "Rocket": "🔴", "BanglaQR": "📱"}
+    order = list(_DEP_STATS_MAIN) + sorted(k for k in ms if k not in _DEP_STATS_MAIN)
+    lines, g_total, g_cnt = [], 0.0, 0
+    for k in order:
+        d = ms.get(k, {}) or {}
+        t, c = float(d.get("total", 0) or 0), int(d.get("count", 0) or 0)
+        g_total += t
+        g_cnt += c
+        lines.append(f"{icons.get(k, '💳')} <b>{display_method_name(k)}</b>\n"
+                     f"     💰 <b>{_fmt_money(t)} Tk</b>  •  📦 {c} টা ডিপোজিট")
+    since = st.get("since") or "এখনো কোনো ডিপোজিট গোনা হয়নি"
+    text = (
+        "📊 <b>Deposit হিসাব (মেথড অনুযায়ী)</b>\n\n"
+        + "\n\n".join(lines)
+        + "\n\n━━━━━━━━━━━━━━━\n"
+        f"🧮 <b>মোট: {_fmt_money(g_total)} Tk</b>  •  📦 {g_cnt} টা\n"
+        f"🕒 হিসাব শুরু: <b>{since}</b>\n\n"
+        "<i>শুধু approve হওয়া ডিপোজিট গোনা হয় (cashback/bonus বাদে)। "
+        "ক্লিয়ার করলে শুধু এই হিসাব শূন্য হবে — ইউজারের ব্যালেন্স বা ডিপোজিট history মুছবে না।</i>"
+    )
+    mk = types.InlineKeyboardMarkup()
+    if confirm:
+        text = ("⚠️ <b>হিসাব ক্লিয়ার করবেন?</b>\n\n"
+                f"এখনকার মোট <b>{_fmt_money(g_total)} Tk</b> ({g_cnt} টা) হিসাব শূন্য হয়ে যাবে এবং নতুন করে গোনা শুরু হবে।\n"
+                "<i>ইউজারের ব্যালেন্স বা ডিপোজিট history মুছবে না।</i>")
+        mk.row(InlineBtn("✅ হ্যাঁ, ক্লিয়ার করুন", style="danger", callback_data="admin_bset_dstcy"),
+               InlineBtn("❌ না", style="primary", callback_data="admin_bset_dst"))
+    else:
+        mk.row(InlineBtn("🔄 রিফ্রেশ", style="primary", callback_data="admin_bset_dst"),
+               InlineBtn("🗑 হিসাব ক্লিয়ার", style="danger", callback_data="admin_bset_dstc"))
+        mk.row(InlineBtn("🔙 Bot Settings", style="primary", callback_data="admin_bot_settings"))
+    return text, mk
+
+
 def _bot_settings_view():
     db = load_db()
     mt = is_maintenance_mode(db)
@@ -31609,6 +31856,7 @@ def _bot_settings_view():
     )
     markup.row(InlineBtn("📞 Support Username", style="primary", callback_data="admin_bset_edit_support"))
     markup.row(InlineBtn("🌐 OTP Site Link", style="primary", callback_data="admin_bset_edit_otpsite"))
+    markup.row(InlineBtn("📊 Deposit হিসাব (মেথড অনুযায়ী)", style="success", callback_data="admin_bset_dst"))
     markup.row(InlineBtn(f"📢 Force Join Channels ({len(CHANNELS)})", style="primary", callback_data="admin_bset_ch"))
     markup.row(InlineBtn("🔙 Admin Panel", style="primary", callback_data="back_admin"))
     return text, markup
@@ -31663,6 +31911,22 @@ def _bot_settings_worker_impl(call):
 
     if data.startswith("admin_bset_ch"):
         _fc_cb(call)
+        return
+
+    if data in ("admin_bset_dst", "admin_bset_dstc", "admin_bset_dstcy"):
+        if data == "admin_bset_dstcy":
+            _dep_stats_clear()
+            try:
+                log_action("DEP_STATS_CLEAR", uid, "Deposit হিসাব ক্লিয়ার")
+            except Exception:
+                pass
+        _t, _m = _dep_stats_view(confirm=(data == "admin_bset_dstc"))
+        try:
+            bot.edit_message_text(_t, call.message.chat.id, call.message.message_id,
+                                  parse_mode="HTML", reply_markup=_m)
+        except Exception as _e:
+            if "not modified" not in str(_e).lower():
+                bot.send_message(uid, _t, parse_mode="HTML", reply_markup=_m)
         return
 
     if data == "admin_bset_mt":
@@ -36144,7 +36408,7 @@ def _callback_worker_impl(call):
         _bdb = load_db()
         if callback_data.startswith("admin_bnc_tg_"):
             _bkey = {"auto": "dep_binance_auto_enabled", "crypto": "dep_binance_crypto_enabled",
-                     "pay": "dep_binance_pay_enabled", "bsc": "dep_binance_bsc_enabled"
+                     "pay": "dep_binance_pay_enabled", "bsc": "dep_binance_bsc_enabled", "ltc": "dep_binance_ltc_enabled"
                      }.get(callback_data.replace("admin_bnc_tg_", "", 1))
             if _bkey:
                 _bnew = not _bdb.get("settings", {}).get(_bkey, True)
@@ -38785,7 +39049,7 @@ def display_method_name(method):
     দেখিয়ে সবসময় real মেথডের নাম (যেমন 'Binance') দেখানো হয়। internal
     লজিক/কম্পারিজনে (if method == "BinanceAuto") এই ফাংশন ব্যবহার করা
     হয় না, শুধু ডিসপ্লে টেক্সটে ব্যবহার হয়।"""
-    return {"BinanceAuto": "Binance", "BinancePay": "Binance Pay", "BinanceBSC": "Binance BEP-20 (USDT)", "BanglaQR": "Bangla QR"}.get(method, method)
+    return {"BinanceAuto": "Binance", "BinancePay": "Binance Pay", "BinanceBSC": "Binance BEP-20 (USDT)", "BinanceLTC": "Litecoin (LTC)", "BanglaQR": "Bangla QR"}.get(method, method)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -39453,6 +39717,7 @@ def _auto_approve_deposit_locked(db, req_id, req, trx_id, sms_amount):
     _DB_EXECUTOR.submit(_update_db_path_sync, "/verified_trxids",
                      {str(i): v for i, v in enumerate(db.get("verified_trxids", []))})
     _update_db_cache_in_place(db)
+    _dep_stats_add(db["deposit_requests"][req_id].get("method"), amount)   # 📊 মেথড অনুযায়ী হিসাব
 
     # ⚡ User কে সাথে সাথে clear balance notification
     try:
@@ -39661,6 +39926,470 @@ def is_payment_received_sms(body, method=None):
     has_trxid  = bool(re.search(r'TrxID|Trx\s*ID|TxnID|transaction\s*id|reference', body, re.IGNORECASE))
     return has_amount and has_trxid
 
+# ═══════════════════════════════════════════════════════════
+# 📱 BANGLA QR — AUTO APPROVE (SMS সেভ → ইউজারের amount + ফোনের শেষ ৪ ডিজিট দিয়ে ম্যাচ)
+#   1) SMS Forwarder থেকে "QR পেমেন্ট ... থেকে 017****9109 ..." SMS এলে
+#      _process_banglaqr_sms() পার্স করে sms_pending_trxids এ "BQR::<id>" key তে সেভ করে।
+#   2) ইউজার Bangla QR এ amount + নম্বরের শেষ ৪ ডিজিট দিলে process_banglaqr_last4()
+#      ১৫ মিনিটের ভিতরের, ব্যবহার-না-হওয়া, amount + শেষ ৪ ডিজিট সমান SMS খোঁজে →
+#      মিললে auto_approve_deposit() (balance + cashback + notify), না মিললে Pending (Admin approve/reject)।
+#   3) Pending হওয়ার পর SMS দেরিতে এলেও (১৫ মিনিটের ভিতরে) মিললে অটো approve হয়।
+#   4) Pending মেসেজে লাইভ কাউন্টডাউন বক্স (মিনিট:সেকেন্ড) — _bqr_countdown_loop()
+# ═══════════════════════════════════════════════════════════
+_BQR_WINDOW = 900   # সেকেন্ড — SMS ও ডিপোজিট রিকোয়েস্ট ১৫ মিনিটের ভিতর হলেই অটো
+_BQR_BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+_BQR_PH = r"((?:\+?88)?0[\d*xX•#]{3,9}\d{4})(?![\d*xX•#])"   # ০১৭****৯১০৯ / 013***8453 / 0*****6379 / পুরো ১১ ডিজিট
+_bqr_lock = threading.RLock()
+_bqr_recent = {}    # (amount, last4) → শেষ approve/claim এর timestamp (১৫ মিনিটে একই জোড়া ১ বারের বেশি approve ঠেকাতে)
+_bqr_fails = {}     # user_id → [ব্যর্থ ম্যাচের timestamp] (শেষ ৪ ডিজিট brute-force ঠেকাতে)
+_BQR_MAX_FAILS = 5  # ১৫ মিনিটে এতবার না মিললে সাময়িক বন্ধ
+
+
+def _bqr_is_sms(body):
+    """SMS টা Bangla QR পেমেন্টের কিনা (বডিতে আলাদা শব্দ 'QR' বা 'Bangla QR')।"""
+    return bool(re.search(r"\bQR\b|bangla\s?qr", body or "", re.IGNORECASE))
+
+
+def _bqr_parse(raw):
+    """Bangla QR SMS থেকে amount / TrxID / সেন্ডারের নম্বর (বা শেষ ৪ ডিজিট) বের করে। শেষ ৪ ডিজিট না পেলে None।"""
+    t = (raw or "").translate(_BQR_BN_DIGITS)
+    amt = None
+    for m in re.finditer(r"(?:Tk\.?|BDT|৳|Amount\s*[:\-]?)\s*([\d,]+(?:\.\d+)?)", t, re.I):
+        pre = t[max(0, m.start() - 14):m.start()].lower()
+        if "balance" in pre or "fee" in pre or "charge" in pre:
+            continue
+        try:
+            amt = float(m.group(1).replace(",", ""))
+            break
+        except ValueError:
+            continue
+    if amt is None:   # "১০০ টাকা" / "100 Taka" — টাকা সংখ্যার পরে থাকলে
+        for m in re.finditer(r"([\d,]+(?:\.\d+)?)\s*(?:টাকা|taka|tk\b)", t, re.I):
+            try:
+                amt = float(m.group(1).replace(",", ""))
+                break
+            except ValueError:
+                continue
+    if amt is None or amt <= 0:
+        return None
+    mt = re.search(r"(?:Trx\s*ID|Txn\s*ID|Transaction\s*ID|TID)\s*[:\-#.]?\s*([A-Za-z0-9]{6,})", t, re.I)
+    trx = mt.group(1).upper() if mt else None
+    if trx:
+        trx = re.sub(r"(BALANCE|BAL|FEE|CHARGE|AMOUNT|DATE|TIME)+$", "", trx) or trx
+    mp = (re.search(r"(?:from|sender)[^\d]{0,15}" + _BQR_PH, t, re.I)
+          or re.search(r"(?<![\dA-Za-z*xX•#])" + _BQR_PH, t))
+    sender = last4 = None
+    if mp:
+        core = re.sub(r"^\+?88", "", mp.group(1))
+        if core.isdigit():
+            sender, last4 = core, core[-4:]
+        elif core[-4:].isdigit():
+            last4 = core[-4:]
+    if not last4:
+        return None
+    return {"trx": trx, "amount": amt, "sender": sender, "last4": last4}
+
+
+def _bqr_claim(key, used=True):
+    """SMS এন্ট্রি 'used' mark / unmark করে (সবসময় _bqr_lock এর ভিতরে ডাকতে হবে)।"""
+    db = load_db()
+    ent = db.get("sms_pending_trxids", {}).get(key)
+    if not ent:
+        return False
+    ent["used"] = used
+    update_db_path(f"/sms_pending_trxids/{key}/used", used, _async=False)
+    _update_db_cache_in_place(db)
+    return True
+
+
+def _bqr_delete_sms(key):
+    """approve হওয়ার পর SMS এন্ট্রি sms_pending_trxids থেকে মুছে দেয়।
+    (ডুপ্লিকেট approve ঠেকানো _bqr_recent + approved deposit_requests দিয়ে হয়, তাই মুছলে সমস্যা নেই)"""
+    try:
+        with _bqr_lock:
+            db = load_db()
+            db.get("sms_pending_trxids", {}).pop(key, None)
+            _update_db_cache_in_place(db)
+        _fb_ref(f"/sms_pending_trxids/{key}").delete()
+        logging.info(f"BanglaQR SMS deleted after approve | key={key}")
+    except Exception as _e:
+        logging.error(f"BanglaQR SMS delete error | {key} | {_e}")
+
+
+def _bqr_pair(amount, last4):
+    return (round(float(amount), 2), str(last4))
+
+
+def _bqr_recently_approved(db, amount, last4, now_ts):
+    """১৫ মিনিটের ভিতরে একই amount + শেষ ৪ ডিজিটে ইতিমধ্যে approve হয়ে গেছে (বা হচ্ছে) কিনা।
+    (সবসময় _bqr_lock এর ভিতরে ডাকতে হবে)"""
+    try:
+        t = _bqr_recent.get(_bqr_pair(amount, last4))
+        if t and now_ts - t <= _BQR_WINDOW:
+            return True
+        for r in (db.get("deposit_requests", {}) or {}).values():
+            if r.get("method") != "BanglaQR" or r.get("status") != "approved":
+                continue
+            if str(r.get("phone_last4", "")) != str(last4):
+                continue
+            if abs(float(r.get("amount", 0)) - float(amount)) >= 0.01:
+                continue
+            ts = float(r.get("approved_ts") or r.get("created_ts") or 0)
+            if ts and abs(now_ts - ts) <= _BQR_WINDOW:
+                return True
+    except (ValueError, TypeError):
+        pass
+    return False
+
+
+def _bqr_find_sms(db, amount, last4, now_ts):
+    """ব্যবহার-না-হওয়া, ১৫ মিনিটের ভিতরের, amount + শেষ ৪ ডিজিট সমান SMS এর key (সবচেয়ে পুরোনোটা)।"""
+    if _bqr_recently_approved(db, amount, last4, now_ts):
+        return None     # ১৫ মিনিটে একই amount + শেষ ৪ ডিজিট আগেই approve হয়েছে → আর অটো নয় (Pending → Admin)
+    cands = []
+    for key, e in (db.get("sms_pending_trxids", {}) or {}).items():
+        if not str(key).startswith("BQR::") or e.get("used"):
+            continue
+        try:
+            if abs(now_ts - float(e.get("ts", 0))) > _BQR_WINDOW:
+                continue
+            if abs(float(e.get("amount", 0)) - float(amount)) >= 0.01:
+                continue
+        except (ValueError, TypeError):
+            continue
+        if str(e.get("last4", "")) != str(last4):
+            continue
+        trx = e.get("trx")
+        if trx and (admin_is_trx_blocked(trx) or is_trxid_already_used(db, trx)):
+            continue
+        cands.append((float(e.get("ts", 0)), key))
+    cands.sort()
+    return cands[0][1] if cands else None
+
+
+def _bqr_approve(req_id, key):
+    """ডিপোজিট রিকোয়েস্টটা এই SMS দিয়ে অটো approve করে। approve হলে True।"""
+    db = load_db()
+    req = db.get("deposit_requests", {}).get(req_id)
+    ent = db.get("sms_pending_trxids", {}).get(key)
+    if not req or not ent:
+        return False
+    trx = (ent.get("trx") or f"BQR-{req_id}").upper()
+    if req.get("transaction_id") != trx:
+        req["transaction_id"] = trx
+        update_db_path(f"/deposit_requests/{req_id}/transaction_id", trx, _async=False)
+    auto_approve_deposit(req_id, req, trx, ent.get("amount"))
+    ok = load_db().get("deposit_requests", {}).get(req_id, {}).get("status") == "approved"
+    if ok:
+        try:
+            update_db_path(f"/deposit_requests/{req_id}/approved_ts", _time_module.time(), _async=False)
+        except Exception as _e:
+            logging.error(f"BanglaQR approved_ts save error | {req_id} | {_e}")
+        _bqr_delete_sms(key)   # ✅ approve হয়ে গেছে → SMS save থেকে মুছে দাও
+    return ok
+
+
+def _process_banglaqr_sms(sender, body):
+    """Bangla QR SMS সেভ করো; আগে থেকে Pending রিকোয়েস্ট থাকলে (SMS দেরিতে এলে) সেটাও অটো approve।"""
+    rec = _bqr_parse(body)
+    if not rec:
+        logging.warning(f"BanglaQR SMS parse failed | body={body[:100]!r}")
+        try:
+            bot.send_message(ADMIN_ID,
+                f"⚠️ <b>Bangla QR SMS Parse Failed</b>\n\n📨 Sender: <code>{sender}</code>\n"
+                f"📄 Body:\n<code>{body[:300]}</code>", parse_mode="HTML")
+        except Exception:
+            pass
+        return
+    key = f"BQR::{uuid.uuid4().hex[:10]}"
+    now_ts = _time_module.time()
+    late_req_id = None
+    with _bqr_lock:
+        db = load_db()
+        pend = db.setdefault("sms_pending_trxids", {})
+        # একই TrxID এর SMS দুইবার এলে (webhook retry) ইগনোর
+        if rec["trx"]:
+            if is_trxid_already_used(db, rec["trx"]) or any(
+                    str(k).startswith("BQR::") and v.get("trx") == rec["trx"] for k, v in pend.items()):
+                logging.info(f"BanglaQR duplicate SMS ignored: {rec['trx']}")
+                return
+        entry = {"method": "BanglaQR", "amount": rec["amount"], "sender": rec["sender"] or "",
+                 "last4": rec["last4"], "trx": rec["trx"], "body": body[:300], "ts": now_ts,
+                 "time": get_now(), "used": False}
+        pend[key] = entry
+        update_db_path(f"/sms_pending_trxids/{key}", entry, _async=False)
+        _update_db_cache_in_place(db)
+        # ইউজার আগেই রিকোয়েস্ট দিয়ে Pending এ থাকলে (SMS দেরিতে এসেছে) — সবচেয়ে পুরোনোটা ধরো
+        best = None
+        _blocked = _bqr_recently_approved(db, rec["amount"], rec["last4"], now_ts)
+        for rid, r in (db.get("deposit_requests", {}) or {}).items():
+            if _blocked:
+                break
+            if r.get("status") != "pending" or r.get("method") != "BanglaQR":
+                continue
+            if str(r.get("phone_last4", "")) != rec["last4"]:
+                continue
+            try:
+                if abs(float(r.get("amount", 0)) - rec["amount"]) >= 0.01:
+                    continue
+                cts = float(r.get("created_ts", 0))
+                if abs(now_ts - cts) > _BQR_WINDOW:
+                    continue
+            except (ValueError, TypeError):
+                continue
+            if best is None or cts < best[0]:
+                best = (cts, rid)
+        if best:
+            late_req_id = best[1]
+            _bqr_claim(key, True)
+            _bqr_recent[_bqr_pair(rec["amount"], rec["last4"])] = now_ts
+
+    approved = False
+    if late_req_id:
+        try:
+            approved = _bqr_approve(late_req_id, key)
+        except Exception as e:
+            logging.error(f"BanglaQR late-approve error | req={late_req_id} | {e}", exc_info=True)
+        if not approved:
+            with _bqr_lock:
+                _bqr_claim(key, False)
+                _bqr_recent.pop(_bqr_pair(rec["amount"], rec["last4"]), None)
+    try:
+        if approved:
+            bot.send_message(ADMIN_ID,
+                f"✅ <b>Bangla QR — Pending Auto-Approved!</b>\n\n💰 Amount: {rec['amount']} BDT\n"
+                f"📞 শেষ ৪ ডিজিট: <code>{rec['last4']}</code>\n🆔 Request: <code>{late_req_id}</code>\n"
+                f"⚡ <i>ইউজার আগে request দিয়েছিল, SMS এসে অটো approve হয়েছে।</i>", parse_mode="HTML")
+        else:
+            bot.send_message(ADMIN_ID,
+                f"📥 <b>Bangla QR SMS Received</b>\n\n💰 Amount: {rec['amount']} BDT\n"
+                f"📞 শেষ ৪ ডিজিট: <code>{rec['last4']}</code>\n🔑 TrxID: <code>{rec['trx'] or 'N/A'}</code>\n"
+                f"⏳ <i>ইউজার amount + শেষ ৪ ডিজিট দিলে অটো approve হবে।</i>", parse_mode="HTML")
+    except Exception:
+        pass
+
+
+_BQR_TICK = 4   # সেকেন্ড — কাউন্টডাউন মেসেজ কত সেকেন্ড পরপর আপডেট হবে (Telegram rate-limit সেফ)
+
+
+def _bqr_box(bn, request_id, amount, last4, created, remaining):
+    """⏱ সুন্দর কাউন্টডাউন বক্স। remaining = বাকি সেকেন্ড (0 হলে সময় শেষ)।"""
+    remaining = max(0, int(remaining))
+    mm, ss = divmod(remaining, 60)
+    total = _BQR_WINDOW
+    filled = int(round(10 * remaining / total))
+    bar = "🟩" * filled + "⬜" * (10 - filled)
+    if remaining > 0:
+        clock = f"⏳ <b>{mm:02d}:{ss:02d}</b>"
+        note_bn = "✅ SMS মিললেই <b>অটো অ্যাপ্রুভ</b> হবে।"
+        note_en = "✅ It will be <b>auto-approved</b> as soon as the payment SMS matches."
+    else:
+        clock = "⌛ <b>00:00</b>"
+        note_bn = "⌛ <b>অটো-চেকের সময় শেষ।</b> অ্যাডমিন যাচাই করে অ্যাপ্রুভ করবেন।"
+        note_en = "⌛ <b>Auto-check time is over.</b> An admin will verify and approve it."
+    if bn:
+        return (
+            "┏━━━━━━━━━━━━━━━━━━━━┓\n"
+            f"   ⏱ <b>বাকি সময়</b>\n   {clock}\n   {bar}\n"
+            "┗━━━━━━━━━━━━━━━━━━━━┛\n\n"
+            f"🆔 <b>Request ID:</b> <code>{request_id}</code>\n"
+            f"💳 <b>Method:</b> Bangla QR\n💰 <b>Amount:</b> {amount} BDT\n"
+            f"📞 <b>নম্বরের শেষ ৪ ডিজিট:</b> <code>{last4}</code>\n📅 <b>Time:</b> {created}\n\n"
+            f"{note_bn}\n\n⚠️ <i>সমস্যা হলে: @{SUPPORT_USERNAME}</i>")
+    return (
+        "┏━━━━━━━━━━━━━━━━━━━━┓\n"
+        f"   ⏱ <b>Time left</b>\n   {clock}\n   {bar}\n"
+        "┗━━━━━━━━━━━━━━━━━━━━┛\n\n"
+        f"🆔 <b>Request ID:</b> <code>{request_id}</code>\n"
+        f"💳 <b>Method:</b> Bangla QR\n💰 <b>Amount:</b> {amount} BDT\n"
+        f"📞 <b>Last 4 digits:</b> <code>{last4}</code>\n📅 <b>Time:</b> {created}\n\n"
+        f"{note_en}\n\n⚠️ <i>If you face any issue: @{SUPPORT_USERNAME}</i>")
+
+
+def _bqr_countdown_loop(user_id, msg_id, request_id, amount, last4, created, created_ts, bn):
+    """Pending মেসেজটা প্রতি কয়েক সেকেন্ডে এডিট করে লাইভ কাউন্টডাউন দেখায়।
+    approve/reject হয়ে গেলে বা মেসেজ মুছে গেলে নিজে থেকেই থামে।"""
+    last_txt = None
+    try:
+        while True:
+            remaining = _BQR_WINDOW - (_time_module.time() - created_ts)
+            st = (load_db().get("deposit_requests", {}).get(request_id) or {}).get("status")
+            if st != "pending":
+                return                      # approve/reject হয়েছে — মেসেজ অন্য কোড হ্যান্ডেল করে
+            txt = _bqr_box(bn, request_id, amount, last4, created, remaining)
+            if txt != last_txt:
+                try:
+                    bot.edit_message_text(txt, user_id, msg_id, parse_mode="HTML")
+                    last_txt = txt
+                except Exception as e:
+                    es = str(e).lower()
+                    if "not modified" in es:
+                        last_txt = txt
+                    elif "retry after" in es or "too many requests" in es:
+                        _time_module.sleep(5)
+                        continue
+                    else:                   # মেসেজ মুছে গেছে / এডিট করা যাচ্ছে না — থামো
+                        return
+            if remaining <= 0:
+                return
+            _time_module.sleep(min(_BQR_TICK, max(1, remaining)))
+    except Exception as e:
+        logging.error(f"BanglaQR countdown error | req={request_id} | {e}", exc_info=True)
+
+
+def process_banglaqr_last4(message, amount):
+    """Bangla QR ডিপোজিটের শেষ ধাপ — ইউজারের দেওয়া ফোন নম্বরের শেষ ৪ ডিজিট (try/except wrapper)।"""
+    user_id = str(message.chat.id)
+    try:
+        _process_banglaqr_last4_inner(message, user_id, amount)
+    except Exception as e:
+        logging.error(f"process_banglaqr_last4 CRASH | user={user_id} | err={e}", exc_info=True)
+        try:
+            bot.send_message(user_id,
+                "❌ <b>কিছু একটা সমস্যা হয়েছে!</b>\n\nআবার চেষ্টা করুন অথবা সাপোর্টে যোগাযোগ করুন:\n"
+                f"@{SUPPORT_USERNAME}", parse_mode="HTML", reply_markup=get_main_menu(user_id))
+        except Exception:
+            pass
+        try:
+            bot.send_message(ADMIN_ID,
+                f"🚨 <b>Bangla QR Handler Crash!</b>\n\n👤 User: <code>{user_id}</code>\n"
+                f"💰 Amount: {amount}\n❌ Error: <code>{str(e)[:300]}</code>", parse_mode="HTML")
+        except Exception:
+            pass
+
+
+def _process_banglaqr_last4_inner(message, user_id, amount):
+    lang = get_user_lang(user_id)
+    bn = (lang == "bn")
+    if message.text == LANG[lang]["cancel"]:
+        _deposit_cancel_to_main(user_id); return
+
+    raw = (message.text or "").translate(_BQR_BN_DIGITS).replace(" ", "").replace("-", "").lstrip("+")
+    if re.fullmatch(r"(?:88)?01\d{9}", raw):     # পুরো নম্বর দিলেও শেষ ৪ ডিজিট নেওয়া হবে
+        raw = raw[-4:]
+    if not re.fullmatch(r"\d{4}", raw):
+        # STRAY-CLICK GUARD — অন্য বাটনে ক্লিক করলে ২য়বার স্বাভাবিক হ্যান্ডলারে পাঠাও
+        if _dep_amount_bump_fail(user_id) >= 2:
+            _dep_amount_clear_fail(user_id)
+            try:
+                bot.clear_step_handler_by_chat_id(chat_id=message.chat.id)
+            except Exception:
+                pass
+            bot.process_new_messages([message])
+            return
+        msg = bot.send_message(user_id,
+            ("❌ <b>ভুল ইনপুট!</b>\n\nযে নম্বর থেকে টাকা পাঠিয়েছেন তার <b>শেষ ৪ ডিজিট</b> লিখুন।\nউদাহরণ: <code>9109</code>"
+             if bn else
+             "❌ <b>Invalid input!</b>\n\nSend the <b>last 4 digits</b> of the number you paid from.\nExample: <code>9109</code>"),
+            parse_mode="HTML", reply_markup=get_cancel_button(user_id))
+        bot.register_next_step_handler(msg, lambda m: process_banglaqr_last4(m, amount))
+        return
+    _dep_amount_clear_fail(user_id)
+    last4 = raw
+
+    # ── ঘন ঘন ভুল ম্যাচ (শেষ ৪ ডিজিট আন্দাজ করা) ঠেকাও ──
+    now_ts = _time_module.time()
+    fl = [t for t in _bqr_fails.get(user_id, []) if now_ts - t < _BQR_WINDOW]
+    _bqr_fails[user_id] = fl
+    if len(fl) >= _BQR_MAX_FAILS:
+        bot.send_message(user_id,
+            ("🚫 <b>অনেকবার ম্যাচ হয়নি।</b>\n\nকিছুক্ষণ পর আবার চেষ্টা করুন অথবা সাপোর্টে যোগাযোগ করুন।\n"
+             if bn else
+             "🚫 <b>Too many unmatched attempts.</b>\n\nPlease try again later or contact support.\n")
+            + f"@{SUPPORT_USERNAME}", parse_mode="HTML", reply_markup=get_main_menu(user_id))
+        return
+
+    db = load_db()
+    # ── দৈনিক ডিপোজিট লিমিট ──
+    today = datetime.now(BD_TZ).strftime("%d/%m/%Y")
+    daily_total = sum(
+        int(float(r.get("amount", 0))) for r in db.get("deposit_requests", {}).values()
+        if r.get("user_id") == user_id and r.get("status") == "approved" and r.get("date", "").startswith(today))
+    if daily_total + amount > MAX_DAILY_DEPOSIT:
+        bot.send_message(user_id,
+            f"❌ <b>দৈনিক ডিপোজিট সীমা অতিক্রম!</b>\n\n📊 আজ করেছেন: <b>{daily_total} BDT</b>\n"
+            f"✅ আজ আর করতে পারবেন: <b>{max(0, MAX_DAILY_DEPOSIT - daily_total)} BDT</b>\n\nবেশি লাগলে সাপোর্টে যোগাযোগ করুন।",
+            parse_mode="HTML", reply_markup=get_main_menu(user_id))
+        return
+
+    _verify_msg = None
+    try:
+        _verify_msg = bot.send_message(user_id, "⏳ <b>Verifying Your Payment...</b>", parse_mode="HTML").message_id
+        _VERIFY_MSGS[user_id] = _verify_msg
+    except Exception:
+        pass
+
+    request_id = f"DEP-{uuid.uuid4().hex[:6].upper()}"
+    current_time = get_now()
+    matched_key = None
+    # 🔒 SMS খোঁজা + claim (বা Pending রেকর্ড তৈরি) একই lock এর ভিতরে — SMS-thread এর সাথে race নেই
+    with _bqr_lock:
+        db = load_db()
+        matched_key = _bqr_find_sms(db, amount, last4, now_ts)
+        record = {"request_id": request_id, "user_id": user_id, "method": "BanglaQR",
+                  "amount": amount, "transaction_id": f"BQR-{request_id}", "status": "pending",
+                  "date": current_time, "is_auto": bool(matched_key), "phone_last4": last4,
+                  "created_ts": now_ts}
+        db["deposit_requests"][request_id] = record
+        update_db_path(f"/deposit_requests/{request_id}", record, _async=False)
+        if matched_key:
+            _bqr_claim(matched_key, True)
+            _bqr_recent[_bqr_pair(amount, last4)] = now_ts
+
+    if matched_key:
+        approved = False
+        try:
+            approved = _bqr_approve(request_id, matched_key)
+        except Exception as e:
+            logging.error(f"BanglaQR approve error | req={request_id} | {e}", exc_info=True)
+        if approved:
+            logging.info(f"BanglaQR AUTO APPROVE | user={user_id} | amount={amount} | last4={last4} | req={request_id}")
+            _verify_vanish(user_id)
+            return
+        with _bqr_lock:                      # approve হয়নি (যেমন Blocked TrxID) → SMS ফেরত দাও, Pending এ যাও
+            _bqr_claim(matched_key, False)
+            _bqr_recent.pop(_bqr_pair(amount, last4), None)
+        _fresh = load_db()["deposit_requests"].get(request_id)
+        if _fresh and _fresh.get("status") == "pending":
+            _fresh["is_auto"] = False
+            update_db_path(f"/deposit_requests/{request_id}/is_auto", False, _async=False)
+    else:
+        _bqr_fails.setdefault(user_id, []).append(now_ts)
+
+    # ⏳ ম্যাচ হয়নি → Pending (Admin approve/reject করবে, অথবা SMS পরে এলে অটো)
+    _verify_vanish(user_id)
+    display_amount = int(amount) if float(amount) == int(amount) else amount
+    _sub_msg = bot.send_message(user_id,
+        _bqr_box(bn, request_id, display_amount, last4, current_time, _BQR_WINDOW),
+        parse_mode="HTML", reply_markup=get_main_menu(user_id))
+    try:   # ⏱ লাইভ কাউন্টডাউন — আলাদা থ্রেডে (মিনিট:সেকেন্ড প্রতি ৪ সেকেন্ডে আপডেট)
+        threading.Thread(target=_bqr_countdown_loop, daemon=True,
+                         args=(user_id, _sub_msg.message_id, request_id, display_amount, last4,
+                               current_time, now_ts, bn)).start()
+    except Exception as _te:
+        logging.error(f"BanglaQR countdown start error | {request_id} | {_te}")
+    try:   # SMS পরে এসে অটো approve হলে এই মেসেজ মুছে ফেলার জন্য id সেভ
+        update_db_path(f"/deposit_requests/{request_id}/pending_msg_id", _sub_msg.message_id, _async=False)
+    except Exception as _pe:
+        logging.error(f"BanglaQR pending_msg_id save error | {request_id} | {_pe}")
+
+    try:
+        markup = types.InlineKeyboardMarkup()
+        markup.add(
+            InlineBtn("✅ Approve", style="success", callback_data=f"dep_approve_{request_id}"),
+            InlineBtn("❌ Reject", style="danger", callback_data=f"dep_reject_{request_id}"))
+        bot.send_message(ADMIN_ID,
+            f"📱 <b>Bangla QR Deposit — SMS মেলেনি (Pending)</b>\n\n"
+            f"🆔 Request: <code>{request_id}</code>\n"
+            f"👤 User: <code>{user_id}</code> (@{get_cached_username(user_id)})\n"
+            f"💰 Amount: {amount} BDT\n📞 শেষ ৪ ডিজিট: <code>{last4}</code>\n📅 {current_time}\n\n"
+            f"<i>SMS পরে ১৫ মিনিটের ভিতরে এলে অটো approve হবে, অথবা নিচের বাটনে নিজে approve/reject করুন।</i>",
+            parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        pass
+    log_action("DEPOSIT_REQUEST", user_id, f"Method: BanglaQR, Amount: {amount}, Last4: {last4}, Auto: False")
+
+
 def process_sms(sender, body):
     """
     ══════════════════════════════════════════════════════════════
@@ -39693,6 +40422,11 @@ def process_sms(sender, body):
 
 def _process_sms_inner(sender, body):
     """process_sms এর inner logic — top-level try/except এ wrapped।"""
+    # 📱 Bangla QR SMS — আলাদা path (শেষ ৪ ডিজিট দিয়ে ম্যাচ হয়, TrxID লাগে না)
+    if _bqr_is_sms(body):
+        _process_banglaqr_sms(sender, body)
+        return
+
     # ── Step 1: Method detect ──
     method = detect_method(sender, body)
     if not method:
