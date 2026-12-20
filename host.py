@@ -6941,13 +6941,18 @@ def _pe_rebuild():
 
 def load_premium_emojis(saved, btn_map=None):
     """Startup এ MySQL থেকে লোড: saved={hexkey: emoji_id}, btn_map={hex(text): original}"""
+    for _dk, _dv in _PE_DEFAULT_EMOJIS.items():        # ডিফল্ট আগে
+        _PE_MAP.setdefault(_pe_key(_dk), str(_dv))
     if isinstance(saved, dict):
         for h, i in saved.items():
-            if i:
-                try:
-                    _PE_MAP[_pe_unhex(h)] = str(i)
-                except Exception:
-                    pass
+            try:
+                _k = _pe_unhex(h)
+                if i:
+                    _PE_MAP[_k] = str(i)               # অ্যাডমিনের সেট করা মান ডিফল্টকে ছাপিয়ে যায়
+                else:
+                    _PE_MAP.pop(_k, None)              # অ্যাডমিন মুছেছে → ডিফল্টও ফিরবে না
+            except Exception:
+                pass
     _pe_rebuild()
     if isinstance(btn_map, dict):
         for h, orig in btn_map.items():
@@ -7032,9 +7037,40 @@ def _pe_entities(text):
 
 
 def _pe_err_is_emoji(e):
-    s = str(e).lower()
+    """শুধু Telegram এর নিজের 400 Bad Request (emoji/আইকন সংক্রান্ত) হলেই True।
+    ⚠️ নেটওয়ার্ক/টাইমআউট/429/5xx এরর emoji সমস্যা নয় — আগে এররের URL এ থাকা "tg-emoji"
+    শব্দ ধরেই ভুল করে সব বাটন আইকন বন্ধ হয়ে যেত।"""
+    try:
+        import requests as _rq
+        if isinstance(e, _rq.exceptions.RequestException):
+            return False                       # ConnectionError / Timeout ইত্যাদি
+    except Exception:
+        pass
+    code = getattr(e, "error_code", None)
+    if code is not None and code != 400:
+        return False                           # 429 / 5xx ইত্যাদি
+    desc = getattr(e, "description", None)
+    if desc is None:
+        return False                           # Telegram এর জবাব নয় → emoji সমস্যা ধরা হবে না
+    s = str(desc).lower()
     return ("emoji" in s or "icon" in s or "entit" in s
             or "document_invalid" in s or "button" in s)
+
+
+_PE_AUTO_RETRY_SEC = 600                       # আইকন বন্ধ হলে ১০ মিনিট পর নিজে আবার চেষ্টা
+
+
+def _pe_icons_on():
+    """আইকন চালু কিনা। অটো-বন্ধ হলে ১০ মিনিট পর নিজে থেকে আবার চালু (ম্যানুয়াল off হলে নয়)।"""
+    if _PE_STATE["icons"]:
+        return True
+    t = _PE_STATE.get("off_at") or 0
+    if t and _pe_time.time() - t >= _PE_AUTO_RETRY_SEC:
+        _PE_STATE["icons"] = True
+        _PE_STATE["off_at"] = 0
+        logging.warning("🔄 বাটন আইকন অটো আবার চালু করা হলো (আগের বন্ধ হওয়া সাময়িক ছিল কিনা যাচাই)")
+        return True
+    return False
 
 
 def _pe_chat_is_admin(fn_name, args, kwargs):
@@ -7104,7 +7140,8 @@ def _pe_wrap(fn, text_idx, text_field, ent_field):
                 try:
                     r = fn(*a, **k)
                     _PE_STATE["icons"] = False
-                    _PE_STATE["err"] = str(e)[:300]
+                    _PE_STATE["off_at"] = _pe_time.time()
+                    _PE_STATE["err"] = str(getattr(e, "description", None) or e)[:300]
                     logging.error("⚠️ Telegram বাটন আইকন (icon_custom_emoji_id) নিচ্ছে না "
                                   f"— বাটন আইকন বন্ধ করা হলো: {e}")
                     return r
@@ -7169,7 +7206,7 @@ _PBI_DEFAULT_ICONS = {
     "i:edumail_27_item": "5354826222331245563",  # edumail_27_item
     "r:Hotmail [Used]": "5469730010682114102",  # Hotmail [Used]
     "r:mixed mail": "5008025248314950702",  # mixed mail
-    "r:Proxy &Vpn": "5796407074346767851",  # Proxy &Vpn
+    "r:Proxy &Vpn": "5251203410396458957",  # Proxy &Vpn
     "i:profile_go_orders": "6323096332579899122",  # My Orders
     "r:Terms & Conditions": "6323281660418722019",  # Terms & Conditions
     "r:Outlook": "5979047775470358891",  # Outlook
@@ -7190,13 +7227,13 @@ _PBI_DEFAULT_ICONS = {
     "r:Sell Dollar": "6102842704469692284",  # Sell Dollar
     "r:Buy Dollar": "5409048419211682843",  # Buy Dollar
     "r:7️⃣ 711Proxy": "5987827457422528944",  # 7️⃣ 711Proxy
-    "i:proxychk_owlmb": "5048863871834522790",  # Owl proxy
+    "i:proxychk_owlmb": "6154203259130093357",  # Owl proxy
     "i:proxychk_h143": "5989880761027662656",  # 🅷 H143 Proxy
-    "i:proxychk_9proxy": "5990144265861206317",  # 9️⃣ 9Proxy
+    "i:proxychk_9proxy": "6143321667427904097",  # 9️⃣ 9Proxy
     "i:dep_method_nagad": "6082388335039351641",  # Nagad (auto)
-    "i:depbc_menu": "5384321407725358581",  # Binance Crypto
+    "i:depbc_menu": "5384321407725358581",  # depbc_menu
     "i:depbc_pay": "5888561507557447441",  # Binance Pay
-    "i:depbc_bsc": "5345889288741461772",  # BSC / BEP-20 (USDT)
+    "i:depbc_bsc": "5345889288741461772",  # BSC / BEP-20
     "i:allvpn_cat_3d": "6037533655105016950",  # Vpn 3days
     "i:allvpn_cat_6d": "6037533655105016950",  # Vpn 7days
     "i:allvpn_cat_14d": "6037533655105016950",  # Vpn14days
@@ -7211,30 +7248,240 @@ _PBI_DEFAULT_ICONS = {
     "i:dep_method_rocket": "5346042941196507141",  # Rocket (auto)
     "i:dep_back_to_origin": "4972453139463537420",  # Back
     "i:dep_cancel_flow": "5032973497861669622",  # Cancel
-    "i:depbc_back": "4972453139463537420",  # Back
-    "i:edumail_01_item_0": "5008025248314950702",  # 8edu.org
+    "i:depbc_back": "4972453139463537420",  # go_back
+    "i:edumail_01_item_0": "5008025248314950702",  # edumail_01_item_0
     "i:edumail_1490_item_5": "6235262662238804887",  # edumail_1490_item_5
     "r:🆕 Product3Bulk বাটন": "6237502556403144574",  # 🆕 Product3Bulk বাটন
     "r:🆕 Product1 বাটন": "5309891123429253037",  # 🆕 Product1 বাটন
     "r:🆕 Product2 বাটন": "5309891123429253037",  # 🆕 Product2 বাটন
     "r:Outlook [Used]": "5309891123429253037",  # Outlook [Used]
     "r:OUTLOOK Domains": "5309891123429253037",  # OUTLOOK Domains
-    "i:proxy_owl_p1": "5048863871834522790",  # Owl 280MB — 5BDT (🔴0pcs)
-    "i:gbproxy_go_proxy_owl": "5048863871834522790",  # Owl Proxy
-    "i:gbproxy_go_proxy_711proxy": "5796407074346767851",  # 7️⃣ 711Proxy
-    "i:gbproxy_go_proxy_9proxy": "5776009896700940384",  # 9️⃣ 9Proxy
-    "i:gbproxy_go_proxy_cli": "5335023107381935964",  # Cli Proxy
-    "i:gbproxy_go_proxy_abc": "5411601863168514604",  # ABC Proxy
-    "i:edumail_27_item_2": "5292170346063995499",  # azhpoly.org
-    "i:edumail_27_item_1": "5292170346063995499",  # azhpoly.org
-    "i:edumail_27_item_0": "5292170346063995499",  # azhpoly.org
-    "i:edumail_1490_item_1": "5796209712009581332",  # academiaestea.org
-    "i:edumail_1490_item_0": "5796209712009581332",  # academiaestea.org
-    "i:edumail_01_item_3": "5008025248314950702",  # ghkalihi.us
-    "i:edumail_01_item_2": "5008025248314950702",  # y.jkedu.tokyo
-    "i:edumail_01_item_1": "5008025248314950702",  # 8edu.org
-    "i:admin_edumgr_cat_1490": "5220079633533250496",  # Back
+    "i:proxy_owl_p1": "5048863871834522790",  # proxy_owl_p1
+    "i:gbproxy_go_proxy_owl": "6154203259130093357",  # gbproxy_go_proxy_owl
+    "i:gbproxy_go_proxy_711proxy": "6143393822878475954",  # 7️⃣ 711Proxy
+    "i:gbproxy_go_proxy_9proxy": "6143321667427904097",  # 9️⃣ 9Proxy
+    "i:gbproxy_go_proxy_cli": "6143145801402033684",  # Cli Proxy
+    "i:gbproxy_go_proxy_abc": "6145628047685984760",  # ABC Proxy
+    "i:edumail_27_item_2": "5292170346063995499",  # utricula.azaleo.us[3.5৳]
+    "i:edumail_27_item_1": "5292170346063995499",  # edumail_27_item_1
+    "i:edumail_27_item_0": "5292170346063995499",  # edumail_27_item_0
+    "i:edumail_1490_item_1": "5796209712009581332",  # en.azaleo.us[42৳]
+    "i:edumail_1490_item_0": "5796209712009581332",  # edumail_1490_item_0
+    "i:edumail_01_item_3": "5008025248314950702",  # bfkk4.com[1.5৳]
+    "i:edumail_01_item_2": "5008025248314950702",  # ecolumb.us[2.5৳]
+    "i:edumail_01_item_1": "5008025248314950702",  # dusasla.com[3৳]
+    "i:admin_edumgr_cat_1490": "5220079633533250496",  # admin_edumgr_cat_1490
+    "i:gbproxy_go_proxy_p5": "5278709892788534920",  # Rapid proxy
+    "i:edumail_01_item_66": "6237502556403144574",  # edumail_01_item_66
+    "i:edumail_01_item_65": "6237502556403144574",  # edumail_01_item_65
+    "i:edumail_01_item_64": "6237502556403144574",  # edumail_01_item_64
+    "i:edumail_01_item_63": "6237502556403144574",  # edumail_01_item_63
+    "i:edumail_01_item_61": "6237502556403144574",  # edumail_01_item_61
+    "i:edumail_01_item_62": "6237502556403144574",  # edumail_01_item_62
+    "i:upload_stock_select_Recovery add Hotmail": "5812213339975060848",  # upload_stock_select_Recovery add Hotmail
+    "r:Recovery add Hotmail": "5812213339975060848",  # Recovery add Hotmail
+    "r:Card add mail": "4967518033061872209",  # Card add mail
+    "i:upload_stock_select_Facebook OTP": "5192651989560874928",  # upload_stock_select_Facebook OTP
+    "r:Facebook OTP": "5192651989560874928",  # Facebook OTP
+    "i:edumail_01_item_69": "6237502556403144574",  # edumail_01_item_69
+    "i:edumail_01_item_68": "6237502556403144574",  # edumail_01_item_68
+    "i:edumail_01_item_67": "6237502556403144574",  # edumail_01_item_67
+    "r:ডিপোজিট (Deposit)": "6087024739350483295",  # ডিপোজিট (Deposit)
+    "r:ব্যালেন্স (Balance)": "5427107837568360763",  # ব্যালেন্স (Balance)
+    "r:Card add Mail": "4967518033061872209",  # Card add Mail
+    "i:upload_stock_select_Card add Mail": "4967518033061872209",  # upload_stock_select_Card add Mail
+    "r:Card adding Mail": "4967518033061872209",  # Card adding Mail
+    "i:gm_pick|gm_claude": "5375437843399189715",  # Claude AI [2৳]
+    "i:gm_pick|gm_chatgpt": "5796185041717433060",  # ChatGPT [2৳]
+    "i:gm_pick|gm_canva": "6111834699540204552",  # Canva [2৳]
+    "i:gm_pick|gm_reddit": "5118634112319488716",  # Reddit [2৳]
+    "i:gm_pick|gm_viber": "5463060437572528782",  # Viber [2৳]
+    "i:gm_pick|gm_github": "5933540612694347912",  # GitHub [2৳]
+    "i:gm_pick|gm_netflix": "4990092939515396984",  # Netflix [2৳]
+    "i:gm_pick|gm_spotify": "6321225560789877992",  # Spotify [2৳]
+    "i:gm_pick|gm_snapchat": "5330248916224983855",  # Snapchat [2৳]
+    "i:gm_pick|gm_linkedin": "6224222994265279792",  # LinkedIn [2৳]
+    "i:gm_pick|gm_pinterest": "5368456936700263949",  # Pinterest [2৳]
+    "i:gm_pick|gm_microsoft": "5979047775470358891",  # Microsoft / Outlook [2৳]
+    "i:gm_pick|gm_discord": "5325612636467903082",  # Discord [2৳]
+    "i:gm_pick|gm_twitter": "5309926458125203145",  # X / Twitter [2৳]
+    "i:gm_pick|gm_whatsapp": "5935973359480213803",  # WhatsApp [2৳]
+    "i:gm_pick|gm_amazon": "5334621188637336935",  # Amazon [2৳]
+    "i:gm_pick|gm_tiktok": "5249421449940196012",  # TikTok [2৳]
+    "i:gm_pick|gm_locanto": "5866460679594053316",  # Locanto [2৳]
+    "i:gm_pick|gm_instagram": "5474348994605891991",  # Instagram [7.99৳]
+    "i:gm_pick|gm_telegram": "5330237710655306682",  # Telegram [2৳]
+    "i:gm_pick|gm_facebook": "5323261730283863478",  # Facebook [11.99৳]
+    "r:Card adding mail": "5445353829304387411",  # Card adding mail
+    "r:Meta Ai": "5323261730283863478",  # Meta Ai
+    "i:allvpn_cat_3d_p8": "6145568115712337492",  # allvpn_cat_3d_p8
+    "i:allvpn_cat_3d_p7": "6176980733421166764",  # allvpn_cat_3d_p7
+    "i:allvpn_cat_3d_p6": "6145579845268021421",  # allvpn_cat_3d_p6
+    "i:allvpn_cat_3d_p5": "6145400843916025634",  # Vypr VPN — 20BDT (✅50pcs)
+    "i:allvpn_cat_3d_p4": "6179471256107098033",  # Bebra VPN — 20BDT (✅50pcs)
+    "i:allvpn_cat_3d_p3": "6179238486059524283",  # CyberGhost VPN — 20BDT (✅50pcs)
+    "i:allvpn_cat_3d_p2": "6161393803182744707",  # Panda VPN — 20BDT (✅50pcs)
+    "i:allvpn_cat_3d_p1": "6145394719292661639",  # ExpressVPN — 20BDT (✅50pcs)
+    "i:allvpn_cat_6d_p14": "5172439332299998117",  # AVG VPN — 25BDT (✅50pcs)
+    "i:allvpn_cat_6d_p13": "6143192522056283070",  # Quark VPN — 25BDT (✅50pcs)
+    "i:allvpn_cat_6d_p12": "6145334529620976305",  # Avast VPN — 25BDT (✅50pcs)
+    "i:allvpn_cat_6d_p11": "6145449819428102063",  # Hotspot Shield VPN — 25BDT (✅50pcs)
+    "i:allvpn_cat_6d_p10": "6145606632979046873",  # Turbo VPN — 25BDT (✅50pcs)
+    "i:allvpn_cat_6d_p8": "6145400843916025634",  # VPN Proxy Master — 25BDT (✅50pcs)
+    "i:allvpn_cat_6d_p7": "6178995051608153900",  # Norton VPN — 25BDT (✅50pcs)
+    "i:allvpn_cat_6d_p6": "6178995051608153900",  # Bitdefender VPN — 25BDT (✅50pcs)
+    "i:allvpn_cat_6d_p5": "6145579845268021421",  # PIA VPN — 25BDT (✅50pcs)
+    "i:allvpn_cat_6d_p3": "6145373454909579693",  # Surfshark VPN — 25BDT (✅50pcs)
+    "i:allvpn_cat_6d_p2": "6145520656323716136",  # Express Vpn — 25BDT (✅20pcs)
+    "i:allvpn_cat_6d_p1": "6145399095864337104",  # Nord vpn — 25BDT (✅50pcs)
+    "i:allvpn_cat_6d_p4": "6145568115712337492",  # IPVanish VPN — 25BDT (✅50pcs)
+    "i:allvpn_cat_6d_p9": "6145666809765831121",  # HMA VPN — 25BDT (✅50pcs)
+    "i:allvpn_cat_6d_p15": "6145394719292661639",  # X-VPN — 25BDT (✅50pcs)
+    "r:Outlook All type": "6102808052673548025",  # Outlook All type
+    "i:edumail_01_item_9": "5938195768832692153",  # rurasa.my.id[3৳]
+    "i:edumail_01_item_8": "6237502556403144574",  # glymel.my.id[3৳]
+    "i:edumail_01_item_6": "6237502556403144574",  # yuccaeas.striv.us[2৳]
+    "i:edumail_01_item_7": "6237502556403144574",  # melilotu.calys.us[2.5৳]
+    "i:edumail_01_item_5": "6237502556403144574",  # prostanx.striv.us[1৳]
+    "i:edumail_01_item_4": "6237502556403144574",  # robertlaws.org[1.5৳]
+    "i:edumail_01_item_19": "6237502556403144574",  # edumail_01_item_19
+    "i:edumail_01_item_18": "6237502556403144574",  # edumail_01_item_18
+    "i:edumail_01_item_17": "6237502556403144574",  # edumail_01_item_17
+    "i:edumail_01_item_16": "6237502556403144574",  # edumail_01_item_16
+    "i:edumail_01_item_15": "6237502556403144574",  # edumail_01_item_15
+    "i:edumail_01_item_14": "6237502556403144574",  # edumail_01_item_14
+    "i:edumail_01_item_12": "6237502556403144574",  # edumail_01_item_12
+    "i:edumail_01_item_11": "6237502556403144574",  # edumail_01_item_11
+    "i:edumail_01_item_13": "5008025248314950702",  # edumail_01_item_13
+    "i:edumail_01_item_10": "6237502556403144574",  # edumail_01_item_10
+    "r:Card added Edu": "6145521880389393819",  # Card added Edu
+    "i:allvpn_cat_14d_p2": "6129557839137475792",  # Betternet VPN — 50BDT (✅40pcs)
+    "i:allvpn_cat_14d_p4": "6145592304968146707",  # allvpn_cat_14d_p4
+    "r:প্রক্সি &ভিপিএন (Proxy &Vpn)": "5251203410396458957",  # প্রক্সি &ভিপিএন (Proxy &Vpn)
+    "i:admin_bset_edit_livechat": "5323429199648664805",  # Live Chat
+    "i:admin_bset_edit_developer": "5300801237464135848",  # Developer
+    "i:gbproxy_go_proxy_p10": "6143112025779216434",  # gbproxy_go_proxy_p10
+    "i:gbproxy_go_proxy_p7": "6147909495658913509",  # H143
+    "i:gbproxy_go_proxy_p6": "6143192522056283070",  # Best proxy
+    "i:gbproxy_go_proxy_p8": "6143112025779216434",  # gbproxy_go_proxy_p8
+    "i:allvpn_cat_6d_p16": "5172786077894706030",  # PureVPN — 25BDT (✅50pcs)
+    "r:𝐁𝐮𝐲 𝐌𝐚𝐢𝐥": "5440841102871517055",  # 𝐁𝐮𝐲 𝐌𝐚𝐢𝐥
+    "r:𝐌𝐲 𝐏𝐫𝐨𝐟𝐢𝐥𝐞": "5256143829672672750",  # 𝐌𝐲 𝐏𝐫𝐨𝐟𝐢𝐥𝐞
+    "r:𝐏𝐫𝐨𝐱𝐲 &𝐕𝐩𝐧": "4958900559139570572",  # 𝐏𝐫𝐨𝐱𝐲 &𝐕𝐩𝐧
+    "r:𝐃𝐞𝐩𝐨𝐬𝐢𝐭": "5258204546391351475",  # 𝐃𝐞𝐩𝐨𝐬𝐢𝐭
+    "r:𝐏𝐫𝐨𝐱𝐲 𝐜𝐡𝐞𝐜𝐤𝐞𝐫": "4958587679361991667",  # 𝐏𝐫𝐨𝐱𝐲 𝐜𝐡𝐞𝐜𝐤𝐞𝐫
+    "r:𝐂𝐨𝐝𝐞</>": "5300801237464135848",  # 𝐂𝐨𝐝𝐞</>
+    "r:𝐒𝐮𝐩𝐩𝐨𝐫𝐭": "5438511323631609540",  # 𝐒𝐮𝐩𝐩𝐨𝐫𝐭
+    "r:𝐌𝐨𝐫𝐞 𝐎𝐩𝐭𝐢𝐨𝐧": "4956619819836244992",  # 𝐌𝐨𝐫𝐞 𝐎𝐩𝐭𝐢𝐨𝐧
+    "u:Live purchage history": "5260291556899831755",  # Live purchage history
+    "u:All update Channel": "5253464392850221514",  # All update Channel
+    "r:Hotmail & Outlook": "5979047775470358891",  # Hotmail & Outlook
+    "r:Mixed mail": "6302832724122011639",  # Mixed mail
+    "r:Number OTP": "5954224165874569584",  # Number OTP
+    "r:Outlook all type": "5933550168996581523",  # Outlook all type
+    "i:gm_pick|gm_apple": "5303022160757929745",  # Apple [10৳]
+    "i:gm_pick|gm_other": "4956290155326473271",  # Any Other [4.99৳]
+    "i:dep_method_banglaqr": "5422814644093868925",  # Bangla QR
+    "i:depbc_ltc": "5273967072072706245",  # Ł Litecoin (LTC)
+    "i:ho_pick|olegin": "5307986296843541691",  # Outlook can Login [0.9৳]
+    "i:ho_pick|hlogin": "5294121176044414272",  # Hotmail can Login [0.9৳]
+    "i:ho_pick|routlook": "6102808052673548025",  # Recovery added Outlook [0.8৳]
+    "i:ho_pick|rhotmail": "5812213339975060848",  # Recovery added Hotmail [0.8৳]
+    "i:ho_pick|outlook": "6102808052673548025",  # Outlook [0.8৳]
+    "i:ho_pick|hotmail": "5469730010682114102",  # Hotmail [0.8৳]
+    "i:fr_pick|fr": "5465443440047171882",  # Fr Outlook • 1৳
+    "i:fr_pick|frbyom": "5465443440047171882",  # Fr Outlook[byom.de] • 1.1৳
+    "i:fr_pick|frfvia": "5465443440047171882",  # Fr Outlook[fviainboxes.com] • 1৳
+    "u:Developer": "5298568984046616176",  # Developer
+    "u:Live Chat": "5389013045315910821",  # Live Chat
+    "i:gm_otp|bq40sUA7w4RNad2UCJHX17O3": "5372965424000409804",  # Get OTP
+    "i:admin_shop_toggle_5": "5177161837820510828",  # On — 📬 Gmail & iCloud
+    "r:Gmail & iCloud": "5177161837820510828",  # Gmail & iCloud
 }
+
+# 📦 ডিফল্ট মেসেজ-টেক্সট premium emoji ({সাধারণ emoji: custom_emoji_id}) — preset ফাইল থেকে
+_PE_DEFAULT_EMOJIS = {
+    "✅": "5321131452274847846",
+    "✨": "4999015678238262018",
+    "💰": "6240244115632560560",
+    "🔒": "5296369303661067030",
+    "👇": "5470177992950946662",
+    "⚡": "5456140674028019486",
+    "🛍": "5406683434124859552",
+    "🏪": "5278702045883292456",
+    "🏠": "4970038633403777664",
+    "🏷": "6179489655746990404",
+    "📄": "5258477770735885832",
+    "⚙": "4965290516993278759",
+    "👤": "4967667085606912536",
+    "🔤": "5841276284155467413",
+    "🆔": "5841276284155467413",
+    "💳": "4967518033061872209",
+    "📦": "5409380072291316349",
+    "👥": "5258513401784573443",
+    "⌛": "5298572699193325446",
+    "⏳": "5298572699193325446",
+    "🎁": "6239757001916684461",
+    "💵": "6285003683516127521",
+    "🤙": "5258337316715373336",
+    "📧": "6237502556403144574",
+    "✉": "6192669510219080883",
+    "📝": "5033080906403808074",
+    "📌": "6239959239041751073",
+    "🌐": "4969799614178788098",
+    "🔍": "5231012545799666522",
+    "📊": "6001546944470587024",
+    "📢": "4967957395331351254",
+    "⚠": "5447644880824181073",
+    "🚫": "5240241223632954241",
+    "📎": "4967656361073574498",
+    "🔗": "5420517437885943844",
+    "🔴": "6044112265102235520",
+    "🟢": "5981066684977384749",
+    "🗓": "5413879192267805083",
+    "🔢": "5352862640592949843",
+    "🎉": "5208541126583136130",
+    "🔑": "6248827899831391314",
+    "📥": "6046627337821231012",
+    "✏": "5395444784611480792",
+    "🥳": "5255706846815077966",
+    "🔐": "5296369303661067030",
+    "↪": "5215613971352004352",
+    "📞": "5857190744304916963",
+    "🦉": "5048863871834522790",
+    "❌": "5337249876126215335",
+    "🔙": "5352759161945867747",
+    "🟡": "5021618274345943603",
+    "🟠": "5325847502459510520",
+    "🔵": "5474554835208527181",
+    "⏱": "5382194935057372936",
+    "🚧": "4970181191958266458",
+    "🗂": "5798700621242568649",
+    "📂": "5798700621242568649",
+    "📬": "6192669510219080883",
+    "💱": "5402186569006210455",
+    "❓": "5436113877181941026",
+    "➡": "6239913824057563150",
+    "👌": "6249148149772851913",
+    "📶": "5981316961311658202",
+    "📅": "5030732809128379408",
+    "👀": "5210956306952758910",
+    "⭐": "6181314114904658738",
+    "📣": "5424818078833715060",
+    "🫯": "5364109867156001787",
+    "☎": "5465169893580086142",
+    "🛒": "5440841102871517055",
+    "🖥": "5300801237464135848",
+    "🎧": "4970075771985986281",
+}
+
+# ✅ মডিউল লোড হওয়ার সাথে সাথেই বসে — MySQL লোড ফেল করলেও ডিফল্ট emoji থাকবে।
+# অ্যাডমিন /btnemoji বা /premoji থেকে সেট/মুছলে DB-র মানই অগ্রাধিকার পায় (load_* এ)।
+for _k, _v in _PBI_DEFAULT_ICONS.items():
+    _PBI_MAP.setdefault(_k, str(_v))
+for _k, _v in _PE_DEFAULT_EMOJIS.items():
+    _PE_MAP.setdefault(_pe_key(_k), str(_v))
+_pe_rebuild()
 
 _PBI_PAGE = 10
 
@@ -7418,11 +7665,14 @@ def load_premium_btn_icons(saved, strip=True, admin_auto=True):
         _PBI_MAP.setdefault(_k, str(_i))
     if isinstance(saved, dict):
         for h, i in saved.items():
-            if i:
-                try:
-                    _PBI_MAP[bytes.fromhex(h).decode("utf-8")] = str(i)
-                except Exception:
-                    pass
+            try:
+                _k = bytes.fromhex(h).decode("utf-8")
+                if i:
+                    _PBI_MAP[_k] = str(i)              # অ্যাডমিনের সেট করা মান ডিফল্টকে ছাপিয়ে যায়
+                else:
+                    _PBI_MAP.pop(_k, None)             # অ্যাডমিন মুছেছে → ডিফল্টও ফিরবে না
+            except Exception:
+                pass
     _PBI_STATE["strip"] = bool(strip)
     _PBI_STATE["admin_auto"] = bool(admin_auto)
 
@@ -7497,7 +7747,7 @@ _pbi_scan_source()
 
 
 def _pe_convert_markup_dict(d):
-    if not isinstance(d, dict) or not _PE_STATE["icons"]:
+    if not isinstance(d, dict) or not _pe_icons_on():
         return d
     if getattr(_PE_TLS, "off", False):
         return d
@@ -7535,7 +7785,7 @@ if _pe_orig_cm is not None:
     def _pe_cm(markup):
         out = _pe_orig_cm(markup)
         try:
-            if (isinstance(out, str) and _PE_STATE["icons"]
+            if (isinstance(out, str) and _pe_icons_on()
                     and not getattr(_PE_TLS, "off", False)
                     and ("keyboard" in out)):
                 d = _pe_json.loads(out)
@@ -7951,6 +8201,7 @@ def _pe_cmd(message):
         return
     if len(parts) >= 3 and parts[1] == "icons":
         _PE_STATE["icons"] = parts[2].strip().lower() in ("on", "1", "yes")
+        _PE_STATE["off_at"] = 0                    # ম্যানুয়াল সেট — অটো রি-ট্রাই নয়
         bot.send_message(message.chat.id,
                          "বাটন আইকন: " + ("চালু ✅" if _PE_STATE["icons"] else "বন্ধ ⛔"))
         return
@@ -8764,6 +9015,61 @@ GMAIL_SENDERS = {          # প্ল্যাটফর্ম -> প্রে�
     "gm_audible": ["audible"],                    # audible.com / audible.co.uk ইত্যাদি
     "gm_other": [],                               # 📥 Any Other — উপরের সব সার্ভিসের প্রেরক বাদে বাকি সবকিছু (বিশেষ হ্যান্ডলিং)
 }
+
+# ───────────────────────────────────────────────────────────────────────────
+# 🖇️ OTP PAGE LINK — ক্রেতাকে যে "link" পাঠানো হয়, সেটার ভেতরে gmail, service key,
+# time, app password সব মিশিয়ে এনক্রিপ্ট করা থাকে (শুধু ইমেইলটা পড়া যায়, বাকিটা না)।
+# এই link টা otp_page.py সাইটের "Gmail OTP" ঘরে পেস্ট করলে ওই সাইট এটা ডিকোড করে
+# শুধু কেনা সার্ভিসের ইনবক্স access দেয় (অন্য সার্ভিসের মেইল দেখা যায় না)।
+#
+# ⚠️ otp_page.py একটা আলাদা স্ট্যান্ডঅ্যালোন সাইট — এই বটের DB তে তার এক্সেস নেই,
+# তাই পুরো তথ্য (email/app_password/service/সময়) link এর ভেতরেই এনক্রিপ্ট করে পাঠানো হয়।
+# দুই পাশেই (host.py ও otp_page.py) একই GMAIL_LINK_SECRET env var বসাতে হবে, নইলে
+# otp_page.py লিংক ডিকোড করতে পারবে না। সার্ভিস-ভিত্তিক sub-key ব্যবহার করা হয় বলে
+# একটা সার্ভিসের লিংক অন্য সার্ভিসের ডেটা হিসেবে কখনো ডিকোড হবে না।
+# ───────────────────────────────────────────────────────────────────────────
+import base64 as _gm_b64
+import struct as _gm_struct
+
+GMAIL_LINK_SECRET = os.environ.get("GMAIL_LINK_SECRET", "CHANGE-ME-same-value-on-otp_page.py")
+
+
+def _gl_subkey(platform_key: str) -> bytes:
+    return hmac.new(GMAIL_LINK_SECRET.encode("utf-8"), str(platform_key).encode("utf-8"), hashlib.sha256).digest()
+
+
+def _gl_keystream(subkey: bytes, nonce: bytes, length: int) -> bytes:
+    out, counter = b"", 0
+    while len(out) < length:
+        out += hmac.new(subkey, nonce + _gm_struct.pack(">I", counter), hashlib.sha256).digest()
+        counter += 1
+    return out[:length]
+
+
+def gmail_link_encode(email: str, app_password: str, platform_key: str, expire_ts: int = 0) -> str:
+    """email/app_password/platform/সময় -> একটা অপেক (base64) টোকেন।"""
+    payload = {"e": str(email), "p": str(app_password), "k": str(platform_key),
+               "t": int(_gm_time.time()), "x": int(expire_ts or 0)}
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    subkey = _gl_subkey(platform_key)
+    nonce = _gm_secrets.token_bytes(8)
+    cipher = bytes(a ^ b for a, b in zip(raw, _gl_keystream(subkey, nonce, len(raw))))
+    tag = hmac.new(subkey, nonce + cipher, hashlib.sha256).digest()[:12]
+    return _gm_b64.urlsafe_b64encode(nonce + tag + cipher).decode("ascii").rstrip("=")
+
+
+def _gm_otp_link(tok):
+    """tok -> "email#opaque_blob" — otp_page.py এর Gmail OTP ঘরে পেস্ট করার জন্য।"""
+    item = _gm_get_item(tok)
+    if not item:
+        return ""
+    try:
+        blob = gmail_link_encode(item.get("e", ""), item.get("p", ""), item.get("k", ""), item.get("x", 0) or 0)
+        return f"{item.get('e', '')}#{blob}"
+    except Exception as e:
+        logging.error(f"gmail_link_encode error: {e}")
+        return ""
+
 
 GMAIL_BOXES = ["INBOX", "[Gmail]/Spam"]
 
@@ -11790,8 +12096,9 @@ def _gm_run_otp(chat_id, uid, tok, restore_kb=None):
         bot.send_message(chat_id, "💸 এই মেইলের টাকা <b>refund</b> করা হয়েছে (IMAP লগইন হয়নি)। নতুন মেইল কিনুন।",
                          parse_mode="HTML", reply_markup=restore_kb)
         return
-    if _gm_is_expired(item):                      # ⏳ মেয়াদ শেষ → OTP দেওয়া হবে না
+    if _gm_is_expired(item):                      # ⏳ মেয়াদ শেষ → OTP দেওয়া হবে না + লিস্ট থেকে সরাও
         bot.send_message(chat_id, _gm_expired_text(item), parse_mode="HTML", reply_markup=restore_kb)
+        _gm_drop_expired_from_list(uid, {tok})
         return
     plat = item.get("k")
     if plat not in GMAIL_SENDERS:
@@ -11881,16 +12188,24 @@ def _gm_get_otp_entry(user_id, product_name):
     svc = f"{meta.get('emoji', '')} {meta.get('name', 'Email')}".strip()
     mine = _gm_user_items(user_id, cur_plat)            # 🔒 শুধু এই সার্ভিসের (পুরোনো -> নতুন)
     kb = get_product_buy_keyboard(user_id, product_name)
+    _idx = _mysql_get_key(f"gm_user:{user_id}")
+    _idx = _idx if isinstance(_idx, dict) else {}
+    # ⌛ মেয়াদ শেষ মেইল লিস্ট থেকে সরে যাবে
+    _exp = {tok for tok, _e, _p, _t in mine if _gm_is_expired(_idx.get(tok))}
+    if _exp:
+        _gm_drop_expired_from_list(user_id, _exp)
+        mine = [m for m in mine if m[0] not in _exp]
     if not mine:
-        bot.send_message(user_id,
-                         f"⚠️ আপনি এখনও <b>{_gm_e(meta.get('name', 'এই সার্ভিস'))}</b> এর জন্য কোনো মেইল কেনেননি।\n"
-                         "আগে মেইল কিনুন, তারপর Get OTP চাপুন।",
-                         parse_mode="HTML", reply_markup=kb)
+        if _exp:
+            _txt = (f"⌛ আপনার <b>{_gm_e(meta.get('name', 'এই সার্ভিস'))}</b> এর সব মেইলের মেয়াদ শেষ হয়ে গেছে — "
+                    "মেইলগুলো লিস্ট থেকে সরানো হয়েছে।\nনতুন মেইল দরকার হলে শপ থেকে আবার কিনুন।")
+        else:
+            _txt = (f"⚠️ আপনি এখনও <b>{_gm_e(meta.get('name', 'এই সার্ভিস'))}</b> এর জন্য কোনো মেইল কেনেননি।\n"
+                    "আগে মেইল কিনুন, তারপর Get OTP চাপুন।")
+        bot.send_message(user_id, _txt, parse_mode="HTML", reply_markup=kb)
         return
     mine = mine[::-1]                                   # নতুন আগে
     inline = types.InlineKeyboardMarkup()
-    _idx = _mysql_get_key(f"gm_user:{user_id}")
-    _idx = _idx if isinstance(_idx, dict) else {}
     for tok, em, _pl, _ts in mine[:15]:
         _rec = _idx.get(tok)
         if _gm_is_expired(_rec):                  # ⌛ মেয়াদ শেষ
@@ -11945,21 +12260,67 @@ def _gm_restore_stock(product_name, header, items):
         invalidate_stock_cache(product_name)
 
 
+_gm_msgids = {}          # token -> ডেলিভারি মেসেজের message_id (refund হলে ওই মেসেজ ডিলিট করার জন্য)
+
+
+def _gm_remove_from_user(user_id, tok):
+    """🗑️ refund হওয়া মেইল ইউজারের কাছ থেকে পুরোপুরি সরায়:
+    ১) টেলিগ্রামে পাঠানো মেইলের মেসেজ ডিলিট  ২) Get OTP লিস্ট (gm_user) থেকে বাদ
+    ৩) gm_item মুছে দেয় — ফলে OTP/Inbox লিংক আর কাজ করবে না।"""
+    user_id = str(user_id)
+    mid = _gm_msgids.pop(tok, None)
+    if mid:
+        try:
+            bot.delete_message(user_id, mid)
+        except Exception as e:
+            logging.warning(f"gmail refund: delivery msg delete failed user={user_id} tok={tok}: {e}")
+    try:
+        _mysql_atomic_rw(f"gm_user:{user_id}",
+                         lambda cur: {k: v for k, v in (cur or {}).items() if k != tok} if isinstance(cur, dict) else cur)
+    except Exception as e:
+        logging.error(f"gmail refund: user index remove failed user={user_id} tok={tok}: {e}")
+    try:
+        _mysql_delete_key(f"gm_item:{tok}")
+    except Exception as e:
+        logging.error(f"gmail refund: item delete failed tok={tok}: {e}")
+
+
+def _gm_drop_expired_from_list(user_id, toks):
+    """⌛ মেয়াদ শেষ হওয়া মেইল ইউজারের Get OTP লিস্ট (gm_user) থেকে সরায়।
+    gm_item থাকে — তাই পুরোনো লিংক/বাটনে \"Mail Expire\" মেসেজই দেখাবে।"""
+    toks = set(toks)
+    if not toks:
+        return
+    def _mut(cur):
+        if not isinstance(cur, dict):
+            return cur
+        return {k: v for k, v in cur.items() if not (k in toks and _gm_is_expired(v))}
+    try:
+        _mysql_atomic_rw(f"gm_user:{user_id}", _mut)
+    except Exception as e:
+        logging.error(f"gmail expired-list cleanup error user={user_id}: {e}")
+
+
 def _gm_send_items(user_id, order_id, saved, kb, life_min=0):
     """Single: মেইল + ইনলাইন বাটন। Bulk: প্রতিটা মেইল আলাদা মেসেজে + বাটন (কোনো ফাইল নয়)।"""
     life_line = (f"⏳ <b>মেয়াদ:</b> <code>{_gm_fmt_life(life_min)}</code> (কেনার পর থেকে) — এরপর <b>Mail Expire</b> হয়ে যাবে\n\n"
                  if life_min and life_min > 0 else "")
     if len(saved) == 1:
         tok, em = saved[0]
-        bot.send_message(
+        link = _gm_otp_link(tok)
+        link_line = f"🖇️ <b>link:</b> <code>{_gm_e(link)}</code>\n\n" if link else ""
+        _m = bot.send_message(
             user_id,
             "📮 <b>Your Gmail:</b>\n\n"
             f"<code>{_gm_e(em)}</code>\n\n"
-            "👉 এই মেইল দিয়ে অ্যাকাউন্ট খুলে কোড/মেইল আসার পর <b>🔑 Get OTP</b> বাটনে চাপুন।\n\n"
+            f"{link_line}"
+            "👉 এই মেইল দিয়ে অ্যাকাউন্ট খুলে কোড/মেইল আসার পর <b>🔑 Get OTP</b> বাটনে চাপুন, "
+            "অথবা উপরের <b>link</b> টা otp page সাইটের <b>Gmail OTP</b> ঘরে পেস্ট করুন।\n\n"
             f"{life_line}"
             f"🆔 <b>Order:</b> <code>{order_id}</code>\n"
             "⚠️ <i>Please save this info!</i>",
             parse_mode="HTML", reply_markup=_gm_item_inline(tok))
+        _gm_msgids[tok] = getattr(_m, "message_id", None)
         return
     bot.send_message(
         user_id,
@@ -11968,10 +12329,13 @@ def _gm_send_items(user_id, order_id, saved, kb, life_min=0):
         f"🆔 <b>Order:</b> <code>{order_id}</code>\n"
         "⚠️ <i>Please save this info!</i>", parse_mode="HTML")
     for tok, em in saved:
+        link = _gm_otp_link(tok)
+        link_line = f"\n🖇️ <b>link:</b> <code>{_gm_e(link)}</code>" if link else ""
         for _attempt in range(3):
             try:
-                bot.send_message(user_id, f"📧 <b>Email:</b> <code>{_gm_e(em)}</code>",
-                                 parse_mode="HTML", reply_markup=_gm_item_inline(tok, otp_first=True))
+                _m = bot.send_message(user_id, f"📧 <b>Email:</b> <code>{_gm_e(em)}</code>{link_line}",
+                                      parse_mode="HTML", reply_markup=_gm_item_inline(tok, otp_first=True))
+                _gm_msgids[tok] = getattr(_m, "message_id", None)
                 break
             except Exception as e:
                 if "429" in str(e) or "Too Many" in str(e):
@@ -12201,6 +12565,7 @@ def _gm_post_purchase_login_check(user_id, product_name, plat, saved, got, unit_
             if _gm_refund_one(user_id, tok, em, unit_paid, order_id, product_name, detail):
                 total_refund = round(total_refund + unit_paid, 2)
                 ok_items.append((em, detail))
+                _gm_remove_from_user(user_id, tok)        # 🗑️ ইউজারের কাছ থেকে মেইল সরাও
         if not ok_items:
             return
         removed_n = 0
@@ -15566,34 +15931,64 @@ def read_stock_file(product_name, quantity):
         logging.error(f"Stock file read error: {str(e)}\n{traceback.format_exc()}")
         return None
 
+# ⚡ VPN শেয়ার্ড স্টক cache: {path: (mtime_ns, size, header, rows, complete)}
+#   • শুধু শুরুর কয়েকটা row পড়া হয় (পুরো ফাইল নয়) — কারণ শেয়ার্ড স্টকে সবসময় সামনের row-ই দেওয়া হয়
+#   • ফাইল বদলালে (mtime/size) cache অটো বাতিল
+_VPN_SHARED_CACHE = {}
+_VPN_SHARED_CACHE_LOCK = threading.Lock()
+_VPN_SHARED_READ_MIN = 200            # একবারে অন্তত এতগুলো row cache এ রাখা হয়
+
+
 def read_stock_file_shared(product_name, quantity):
     """
     🛡️ VPN (All VPN) প্রোডাক্টের জন্য: stock ফাইল থেকে কিছু মোছে না, ledger claim নেই।
     একই row একাধিক ক্রেতা পেতে পারে (VPN ডেটা শেয়ার্ড — এটাই ইচ্ছিত)।
     CSV BytesIO return করে (read_stock_file এর মতোই format), না থাকলে None।
+    ⚡ আগে প্রতিবার পুরো xlsx পড়া হতো (হাজার row হলে কয়েক সেকেন্ড)। এখন শুধু দরকারি
+    শুরুর row পড়া হয় এবং ফাইল না বদলালে cache থেকে instant দেওয়া হয়।
     """
     import csv as _csv
     path = os.path.join(STOCK_DIR, f"{product_name}.xlsx")
     try:
-        if not os.path.exists(path):
-            return None
         quantity = int(quantity)
-        wb = openpyxl.load_workbook(path, read_only=True)
-        ws = wb.active
-        header_raw = None
-        pool = []
-        for ri, row in enumerate(ws.iter_rows(values_only=True), start=1):
-            if ri == 1:
-                header_raw = list(row)
-                continue
-            if not any(c is not None and str(c).strip() != "" for c in row):
-                continue
-            pool.append([_stock_plain_value(c) for c in row])
-        wb.close()
-
-        if header_raw is None or not pool or len(pool) < quantity:
+        try:
+            st = os.stat(path)
+        except OSError:
             return None
-        header_data = [_stock_plain_value(c) for c in header_raw]
+        sig = (st.st_mtime_ns, st.st_size)
+        header_data, pool = None, None
+        with _VPN_SHARED_CACHE_LOCK:
+            ent = _VPN_SHARED_CACHE.get(path)
+        if ent and ent[0] == sig[0] and ent[1] == sig[1] and (len(ent[3]) >= quantity or ent[4]):
+            header_data, pool = ent[2], ent[3]            # ✅ cache hit — ফাইল পড়া লাগছে না
+        else:
+            want = max(quantity, _VPN_SHARED_READ_MIN)
+            wb = openpyxl.load_workbook(path, read_only=True)
+            header_raw, pool, complete = None, [], True
+            try:
+                ws = wb.active
+                for ri, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                    if ri == 1:
+                        header_raw = list(row)
+                        continue
+                    if not any(c is not None and str(c).strip() != "" for c in row):
+                        continue
+                    pool.append([_stock_plain_value(c) for c in row])
+                    if len(pool) >= want:
+                        complete = False                  # ফাইলে আরও row থাকতে পারে — এখানেই থামো
+                        break
+            finally:
+                wb.close()
+            if header_raw is None:
+                return None
+            header_data = [_stock_plain_value(c) for c in header_raw]
+            with _VPN_SHARED_CACHE_LOCK:
+                if len(_VPN_SHARED_CACHE) > 300:
+                    _VPN_SHARED_CACHE.clear()
+                _VPN_SHARED_CACHE[path] = (sig[0], sig[1], header_data, pool, complete)
+
+        if not pool or len(pool) < quantity:
+            return None
         picked = pool[:quantity]
 
         import io as _io
